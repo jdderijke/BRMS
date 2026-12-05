@@ -1,0 +1,1070 @@
+{#
+  Opnamepagina van BRMS (ARCHITECTURE.md §5.6 punt 2, §5.7): de foto's en video's van de
+  camera's bekijken en verwijderen.
+
+  De pagina toont de opnames van één dag (de nieuwste bovenaan) als lijst, met daarboven
+  één grote weergave van de gekozen opname. Er zijn bewust geen miniaturen: een dag heeft
+  honderden intervalfoto's van elk enkele honderden kB, en over de mobiele verbinding van
+  de boot is dat te veel. Een foto wordt pas opgehaald als hij gekozen wordt.
+
+  Verwijderen gaat niet rechtstreeks: de pagina vraagt het aan de webservice, die een
+  opdracht op de MQTT-bus zet; de opslag-service verwijdert bestand en databaserij (§3.1:
+  één schrijver). Daarom wordt de lijst kort na een opdracht opnieuw opgehaald.
+
+  "Live camera" toont het live-beeld van de camera (§5.7 punt 18), als WebRTC: de techniek
+  van videobellen in de browser. Het programma go2rtc op de Pi geeft de video van de camera
+  ongewijzigd door, dus het volle beeld op volle snelheid. De pagina vraagt het beeld aan
+  bij de webservice (die het doorgeeft aan go2rtc); daarna loopt de video rechtstreeks
+  tussen de browser en go2rtc. Zolang het live-beeld loopt, zijn er de knoppen "Foto" en
+  "Video": die geven de camera-reader een opdracht (poll-nu, §5.7 punt 12) om een opname te
+  maken en op te slaan. Het live-beeld loopt intussen door; het wordt zelf niet opgeslagen.
+
+  Richten (§5.7 punt 19): kan de camera bewegen (veld 'richten' in brms.toml), dan staan er
+  tijdens het live-beeld ook vier richtknoppen. Elke klik beweegt de camera één korte stap;
+  de camera-reader op de Pi stuurt het commando en stopt de camera daarna zelf. Een vaste
+  camera heeft deze knoppen niet.
+
+  Dagoverzicht (tweede weergave): de opnames van de dag worden van oud naar nieuw
+  afgespeeld als een versnelde film. Een intervalfoto staat standaard 1 s in beeld (keuze
+  "Verversen": 0,2 tot 2 s), een foto bij een gebeurtenis (alarm, op verzoek) 5 s, en een
+  video wordt helemaal afgespeeld (met "verder" over te slaan). Met "Verspringen" slaat het
+  overzicht intervalfoto's over: het toont er dan één per 2, 3, 5 of 10 keer het
+  foto-interval van de camera. Dat scheelt tijd en data over de mobiele verbinding. Een foto die tijdens een video van dezelfde camera is gemaakt,
+  doet niet mee: de video laat dat stuk van de dag al zien. Dat gebeurt allemaal in de
+  browser: de Pi maakt er geen videobestand van.
+
+  De bovenbalk, het menu en de kleuren komen uit het gedeelde sjabloon (basis.html) en
+  static/brms.css; hier staat alleen wat bij de opnames hoort.
+#}
+{% extends "basis.html" %}
+
+{% block stijl %}
+<style>
+  #totalen { color: var(--zacht); font-size: 13px; margin: 0 2px 10px; }
+  /* De weergave: de opname past altijd in de breedte en blijft binnen het venster. */
+  /* Het vak heeft een vaste vorm (16:9, de vorm van het camerabeeld) en de foto of video
+     vult dat vak. Zonder vaste vorm verspringt de pagina bij elke wissel tussen foto en
+     video: een video heeft nog geen afmetingen zolang hij niet geladen is. */
+  #beeld { display: flex; justify-content: center; align-items: center; width: 100%;
+           aspect-ratio: 16 / 9; max-height: 70vh;
+           background: #000; border-radius: 8px; overflow: hidden; }
+  #beeld img, #beeld video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  #beeld .leeg { color: #bbb; padding: 40px 12px; text-align: center; }
+  #bij { margin: 8px 0 0; }
+  #bij .tijd { font-weight: 600; margin-right: 8px; }
+  #bij .rest { color: var(--zacht); }
+  /* Het dagoverzicht: de tijdbalk van de dag (00:00 links, 24:00 rechts). */
+  #balk { position: relative; height: 26px; background: var(--raster); border-radius: 4px;
+          cursor: pointer; overflow: hidden; margin-top: 8px; }
+  #balk .bereik { position: absolute; top: 0; bottom: 0; background: var(--rand); }
+  #balk .merk { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px;
+                background: var(--fout); }
+  #balk .merk.video { background: var(--link); }
+  #balk .wijzer { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px;
+                  background: var(--tekst); }
+  #uren { display: flex; justify-content: space-between; color: var(--zacht); font-size: 12px;
+          margin: 2px 0 8px; }
+  #uitleg-dag { color: var(--zacht); font-size: 13px; }
+  #uitleg-dag i { display: inline-block; width: 3px; height: 11px; vertical-align: middle;
+                  margin: 0 5px 0 12px; background: var(--fout); }
+  #uitleg-dag i.video { background: var(--link); }
+  #teller { color: var(--zacht); font-variant-numeric: tabular-nums; }
+  /* De twee keuzelijsten van het dagoverzicht (verversen, verspringen): klein, zodat ze
+     naast de knoppen op de afspeelbalk passen. */
+  #speler label { color: var(--zacht); font-size: 13px; white-space: nowrap; }
+  #speler label select { font-size: 13px; padding: 2px 4px; }
+  /* De vier richtknoppen (§5.7 punt 19): dicht bij elkaar en even breed, zodat ze ook op
+     een telefoon goed te raken zijn. */
+  #richt-knoppen { display: inline-flex; gap: 4px; margin-left: 6px; }
+  #richt-knoppen[hidden] { display: none; }
+  #richt-knoppen button { min-width: 38px; }
+  /* De lijst. */
+  td.vink, th.vink { width: 34px; padding-right: 0; }
+  #rijen td { vertical-align: middle; }
+  #rijen tr { cursor: pointer; }
+  #rijen tr:hover { background: var(--raster); }
+  #rijen tr.gekozen { background: var(--keuze); }
+  .lijst { max-height: 60vh; overflow: auto; }
+  /* Met één camera is de kolom 'Camera' overbodig; dat scheelt ruimte op een telefoon. */
+  body.een-camera .cam { display: none; }
+  /* Smal scherm: elke opname twee korte regels in plaats van een brede tabelrij. Boven de
+     tijd, de aanleiding en de grootte; eronder (kleiner) de soort en de camera. Een dag
+     heeft honderden opnames: de rijen blijven daarom laag. */
+  @media (max-width: 640px) {
+    .lijst thead { display: none; }
+    #rijen tr { display: grid; grid-template-columns: 34px auto 1fr auto; column-gap: 8px;
+                align-items: center; padding: 6px 2px; border-bottom: 1px solid var(--raster); }
+    #rijen td { border: none; padding: 0; }
+    #rijen td:nth-child(1) { grid-row: 1 / span 2; }
+    #rijen td:nth-child(2) { grid-area: 1 / 2; font-variant-numeric: tabular-nums; }
+    #rijen td:nth-child(5) { grid-area: 1 / 3; }
+    #rijen td:nth-child(6) { grid-area: 1 / 4; }
+    #rijen td:nth-child(3) { grid-area: 2 / 2 / auto / span 2; color: var(--zacht); font-size: 13px; }
+    #rijen td:nth-child(4) { grid-area: 2 / 4; color: var(--zacht); font-size: 13px; text-align: right; }
+    #rijen td.niets { grid-column: 1 / -1; padding: 8px 2px; }
+    /* De keuzes bovenaan: twee naast elkaar. */
+    .keuzes label { flex: 1 1 45%; display: flex; align-items: center; gap: 6px; }
+    .keuzes label select { flex: 1 1 auto; min-width: 0; }
+    .keuzes #dag { flex: 1 1 auto; min-width: 0; }
+  }
+</style>
+{% endblock %}
+
+{% block inhoud %}
+
+  <div class="rij keuzes">
+    <button id="vorige" title="Een dag eerder">◀</button>
+    <input type="date" id="dag" title="De dag waarvan de opnames getoond worden">
+    <button id="volgende" title="Een dag later">▶</button>
+    <button id="vandaag">vandaag</button>
+    <label>Camera <select id="camera"></select></label>
+    <label>Weergave <select id="weergave" title="Lijst: opnames kiezen en verwijderen. Dagoverzicht: de dag afspelen als versnelde film.">
+      <option value="lijst">lijst</option>
+      <option value="dag">dagoverzicht</option>
+    </select></label>
+    <label class="alleen-lijst">Soort <select id="type">
+      <option value="">foto's en video's</option>
+      <option value="foto">alleen foto's</option>
+      <option value="video">alleen video's</option>
+    </select></label>
+    <label class="alleen-lijst" title="Uit: alleen wat op verzoek of bij een alarm is gemaakt">
+      <input type="checkbox" id="interval" checked> intervalfoto's</label>
+    <span class="ruimte"></span>
+    <button id="live" title="Het live-beeld van de camera">Live camera</button>
+    <!-- Alleen zolang het live-beeld loopt: een opname maken en opslaan. -->
+    <span id="live-knoppen" hidden>
+      <button id="live-foto" title="Maak nu een foto en sla hem op">Foto</button>
+      <button id="live-video" title="Neem nu een video op en sla hem op">Video</button>
+      <!-- Alleen bij een camera die kan bewegen ('richten' in brms.toml, §5.7 punt 19):
+           elke klik beweegt de camera één korte stap. -->
+      <span id="richt-knoppen" hidden>
+        <button data-richting="links" title="Camera een stap naar links" aria-label="Camera naar links">◀</button>
+        <button data-richting="op" title="Camera een stap omhoog" aria-label="Camera omhoog">▲</button>
+        <button data-richting="neer" title="Camera een stap omlaag" aria-label="Camera omlaag">▼</button>
+        <button data-richting="rechts" title="Camera een stap naar rechts" aria-label="Camera naar rechts">▶</button>
+      </span>
+    </span>
+  </div>
+  <p id="status"></p>
+
+  <!-- De gekozen opname, groot. -->
+  <section class="blok">
+    <div id="beeld"><div class="leeg">Kies een opname uit de lijst.</div></div>
+    <div class="rij" id="bij" hidden>
+      <span><span class="tijd"></span><span class="rest"></span></span>
+      <span class="ruimte"></span>
+      <button id="ouder" class="alleen-lijst" title="De opname ervoor (pijl links)">◀ ouder</button>
+      <button id="nieuwer" class="alleen-lijst" title="De opname erna (pijl rechts)">nieuwer ▶</button>
+    </div>
+    <!-- De bediening van het dagoverzicht. -->
+    <div id="speler" class="alleen-dag" hidden>
+      <div id="balk" title="Klik om naar dat tijdstip te springen"></div>
+      <div id="uren"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+      <div class="rij">
+        <button id="speel" title="Afspelen of pauzeren (spatiebalk)">▶ Afspelen</button>
+        <button id="vorig-beeld" title="Eén opname terug (pijl links)">◀</button>
+        <button id="volgend-beeld" title="Eén opname verder (pijl rechts)">▶</button>
+        <button id="verder" title="Deze video overslaan" hidden>verder ▶▶</button>
+        <span id="teller"></span>
+        <!-- Het tempo van het overzicht (§5.6 punt 2, v0.91); het script vult de keuzes. -->
+        <label title="Hoe lang een intervalfoto in beeld staat">Verversen
+          <select id="verversen"></select></label>
+        <label title="Hoeveel tijd het overzicht per intervalfoto verspringt: een veelvoud van het foto-interval van de camera. Foto's bij een gebeurtenis en video's worden nooit overgeslagen.">Verspringen
+          <select id="verspringen"></select></label>
+        <span class="ruimte"></span>
+        <span id="uitleg-dag"><i></i>foto bij een gebeurtenis<i class="video"></i>video</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- De opnames van de gekozen dag. -->
+  <section class="blok alleen-lijst">
+    <div class="rij">
+      <button id="alles">Alles selecteren</button>
+      <button id="geen">Niets selecteren</button>
+      <span class="ruimte"></span>
+      <!-- Verwijderen in twee stappen, zodat één misklik niets weggooit. -->
+      <button id="verwijder" class="gevaar" disabled>Verwijder selectie</button>
+      <span id="zeker" hidden>
+        <span id="vraag"></span>
+        <button id="ja" class="gevaar">Ja, verwijder</button>
+        <button id="nee">Annuleer</button>
+      </span>
+    </div>
+    <div class="lijst">
+      <table>
+        <thead><tr><th class="vink"></th><th>Tijd</th><th>Soort</th><th class="cam">Camera</th>
+          <th>Aanleiding</th><th class="getal">Grootte</th></tr></thead>
+        <tbody id="rijen"></tbody>
+      </table>
+    </div>
+  </section>
+  <p id="totalen"></p>
+{% endblock %}
+
+{% block script %}
+<script>
+// Door de webservice ingevuld: de camera's uit de configuratie en de grenzen voor opnames.
+const CAMERAS = {{ cameras | tojson }};
+const VIDEO_RUIMTE = {{ video_ruimte | tojson }};     // GB
+const MAX_LIVE = {{ max_live | tojson }};             // seconden; daarna stopt het live-beeld
+const FOTO_BEWAREN = {{ foto_bewaren | tojson }};     // seconden
+
+const el = id => document.getElementById(id);
+let opnames = [];        // de opnames van de gekozen dag, de nieuwste eerst
+let gekozen = null;      // sleutel van de opname in de weergave
+let aanvraag = 0;        // volgnummer van de laatste aanvraag van de lijst
+const geselecteerd = new Set();   // sleutels van de aangevinkte opnames
+
+// Een opname is uniek door camera en tijdstip (de primaire sleutel van de tabel).
+const sleutel = o => o.camera_id + "|" + o.ts;
+
+// --- tekst -----------------------------------------------------------------------------
+const twee = n => String(n).padStart(2, "0");
+const tijd = ts => { const d = new Date(ts * 1000);
+  return twee(d.getHours()) + ":" + twee(d.getMinutes()) + ":" + twee(d.getSeconds()); };
+const datum = d => d.getFullYear() + "-" + twee(d.getMonth() + 1) + "-" + twee(d.getDate());
+const grootte = b => b >= 1e9 ? (b / 1e9).toFixed(1).replace(".", ",") + " GB"
+                   : b >= 1e6 ? (b / 1e6).toFixed(1).replace(".", ",") + " MB"
+                   : Math.round(b / 1e3) + " kB";
+const cameraNaam = id => (CAMERAS.find(c => c.id === id) || {naam: id}).naam;
+// "alarm:vorst" -> "alarm vorst"; de andere aanleidingen staan er zoals ze zijn.
+const aanleiding = a => a.startsWith("alarm:") ? "alarm " + a.slice(6) : a;
+const soort = o => o.type === "video" ? "video " + o.duur + " s" : "foto";
+
+function meld(tekst, fout) {
+  el("status").textContent = tekst || "";
+  el("status").classList.toggle("fout", !!fout);
+}
+
+// --- ophalen ---------------------------------------------------------------------------
+// De gekozen dag loopt van middernacht tot middernacht in de tijd van de browser.
+function laad() { return weergave === "dag" ? laadFilm() : laadLijst(); }
+
+async function laadLijst() {
+  const begin = new Date(el("dag").value + "T00:00:00");
+  if (isNaN(begin)) return;
+  const eind = new Date(begin); eind.setDate(eind.getDate() + 1);
+  const vraag = new URLSearchParams({van: Math.floor(begin / 1000), tot: Math.floor(eind / 1000)});
+  if (el("camera").value) vraag.set("camera", el("camera").value);
+  if (el("type").value) vraag.set("type", el("type").value);
+  if (!el("interval").checked) vraag.set("interval", "0");
+  // Snel achter elkaar een andere dag of keuze: de antwoorden kunnen in een andere volgorde
+  // terugkomen. Alleen het antwoord op de laatste aanvraag telt.
+  const mijn = ++aanvraag;
+  try {
+    const a = await fetch("/api/opnames?" + vraag);
+    if (!a.ok) throw new Error("fout " + a.status);
+    const d = await a.json();
+    if (mijn !== aanvraag) return;
+    opnames = d.opnames;
+    toonTotalen(d.totalen);
+    // Wat niet meer bestaat, kan niet geselecteerd of gekozen blijven.
+    const er = new Set(opnames.map(sleutel));
+    for (const s of [...geselecteerd]) if (!er.has(s)) geselecteerd.delete(s);
+    if (gekozen !== null && !er.has(gekozen)) gekozen = null;
+    toonLijst();
+    // Zolang het live-beeld loopt, blijft dat in het fotovak staan: alleen de lijst wordt
+    // bijgewerkt (toon() zou het live-beeld stoppen).
+    if (gekozen === null && !live) toon(opnames.length ? opnames[0] : null);
+    if (d.vol) meld("Alleen de nieuwste " + opnames.length + " opnames van deze dag staan in de lijst. "
+                    + "Zet de intervalfoto's uit of kies een soort om de rest te zien.");
+  } catch (e) {
+    if (mijn === aanvraag) meld("De opnames konden niet worden opgehaald (" + e.message + ").", true);
+  }
+}
+
+function toonTotalen(t) {
+  const dagen = Math.round(FOTO_BEWAREN / 86400);
+  el("totalen").textContent =
+    "Foto's: " + t.foto[0] + " (" + grootte(t.foto[1] || 0) + "), worden " + dagen + " dagen bewaard"
+    + " · Video's: " + t.video[0] + " (" + grootte(t.video[1] || 0) + " van " + VIDEO_RUIMTE
+    + " GB); is die ruimte vol, dan verdwijnen de oudste.";
+}
+
+// --- de lijst --------------------------------------------------------------------------
+function toonLijst() {
+  const tbody = el("rijen");
+  tbody.replaceChildren();
+  if (!opnames.length) {
+    const tr = tbody.insertRow(), td = tr.insertCell();
+    td.colSpan = 6; td.textContent = "Geen opnames op deze dag (met deze keuze).";
+    td.className = "niets zacht";
+  }
+  for (const o of opnames) {
+    const tr = tbody.insertRow();
+    tr.dataset.sleutel = sleutel(o);
+    tr.classList.toggle("gekozen", sleutel(o) === gekozen);
+    const vink = document.createElement("input");
+    vink.type = "checkbox"; vink.checked = geselecteerd.has(sleutel(o));
+    vink.title = "Selecteren om te verwijderen";
+    // Het vinkje selecteert alleen; een klik elders op de rij toont de opname.
+    vink.addEventListener("click", e => e.stopPropagation());
+    vink.addEventListener("change", () => {
+      vink.checked ? geselecteerd.add(sleutel(o)) : geselecteerd.delete(sleutel(o));
+      toonKnoppen();
+    });
+    const c0 = tr.insertCell(); c0.className = "vink"; c0.append(vink);
+    tr.insertCell().textContent = tijd(o.ts);
+    tr.insertCell().textContent = soort(o);
+    const c3 = tr.insertCell(); c3.className = "cam"; c3.textContent = cameraNaam(o.camera_id);
+    tr.insertCell().textContent = aanleiding(o.aanleiding);
+    const c5 = tr.insertCell(); c5.className = "getal"; c5.textContent = grootte(o.bytes);
+    tr.addEventListener("click", () => toon(o));
+  }
+  toonKnoppen();
+}
+
+function toonKnoppen() {
+  const n = geselecteerd.size;
+  el("verwijder").disabled = n === 0;
+  el("verwijder").textContent = n ? "Verwijder selectie (" + n + ")" : "Verwijder selectie";
+  el("verwijder").hidden = false;
+  el("zeker").hidden = true;
+}
+
+// --- de weergave -----------------------------------------------------------------------
+function toon(o) {
+  eindeLive();
+  gekozen = o ? sleutel(o) : null;
+  for (const tr of el("rijen").rows) tr.classList.toggle("gekozen", tr.dataset.sleutel === gekozen);
+  const beeld = el("beeld");
+  if (!o) {
+    beeld.innerHTML = '<div class="leeg">Kies een opname uit de lijst.</div>';
+    el("bij").hidden = true;
+    return;
+  }
+  // Het pad bestaat alleen uit letters, cijfers, '-', '_', '/' en '.' (door de opslag
+  // gecontroleerd); het kan zo in het adres.
+  const adres = "/opname/" + o.bestand;
+  let inhoud;
+  if (o.type === "video") {
+    inhoud = document.createElement("video");
+    inhoud.controls = true;
+    inhoud.preload = "metadata";      // nog niet de hele video ophalen
+  } else {
+    inhoud = document.createElement("img");
+    inhoud.alt = "Foto van " + cameraNaam(o.camera_id) + " om " + tijd(o.ts);
+  }
+  if (o.type === "foto") inhoud.addEventListener("load", () => zetVorm(inhoud));
+  inhoud.src = adres;
+  beeld.replaceChildren(inhoud);
+  el("bij").hidden = false;
+  el("bij").querySelector(".tijd").textContent = el("dag").value + " " + tijd(o.ts);
+  el("bij").querySelector(".rest").textContent =
+    cameraNaam(o.camera_id) + " · " + soort(o) + " · " + aanleiding(o.aanleiding) + " · " + grootte(o.bytes);
+  const i = opnames.findIndex(x => sleutel(x) === gekozen);
+  // De lijst loopt van nieuw naar oud: "ouder" is verder naar beneden.
+  el("ouder").disabled = i < 0 || i >= opnames.length - 1;
+  el("nieuwer").disabled = i <= 0;
+}
+
+// Geeft het vak de vorm van het echte camerabeeld (standaard 16:9; een andere camera kan
+// 4:3 leveren). Alleen bij een foto: die van dezelfde camera hebben steeds dezelfde vorm,
+// dus het vak verspringt daarna niet meer.
+function zetVorm(foto) {
+  if (foto.naturalWidth && foto.naturalHeight)
+    el("beeld").style.aspectRatio = foto.naturalWidth + " / " + foto.naturalHeight;
+}
+
+function stap(richting) {
+  const i = opnames.findIndex(x => sleutel(x) === gekozen);
+  const doel = opnames[i + richting];
+  if (i < 0 || !doel) return;
+  toon(doel);
+  const tr = [...el("rijen").rows].find(r => r.dataset.sleutel === gekozen);
+  if (tr) tr.scrollIntoView({block: "nearest"});
+}
+
+// --- dagoverzicht ----------------------------------------------------------------------
+// De opnames van de dag als versnelde film (§5.6 punt 2), van oud naar nieuw.
+const DUUR_GEBEURTENIS = 5000;   // ms voor een foto bij een gebeurtenis (alarm, op verzoek)
+// Het tempo van het overzicht is te kiezen met twee keuzelijsten op de afspeelbalk
+// (§5.6 punt 2, v0.91). Aanleiding: over de mobiele verbinding van de boot komt een foto
+// trager binnen dan het overzicht hem wil tonen (een nachtfoto is ruim 1 MB), en een hele
+// dag foto voor foto duurt dan te lang.
+//   Verversen    zoveel seconden staat een intervalfoto in beeld.
+//   Verspringen  zoveel keer het foto-interval van de camera ligt er tussen twee getoonde
+//                intervalfoto's; bij 2× en een interval van 3 minuten dus één foto per
+//                6 minuten. De foto's ertussen worden niet opgehaald.
+const VERVERSEN = [0.2, 0.5, 1.0, 1.5, 2.0];   // s
+const VERVERSEN_STANDAARD = 1.0;
+const VERSPRINGEN = [1, 2, 3, 5, 10];          // × het foto-interval
+const VERSPRINGEN_STANDAARD = 1;
+let verversen = VERVERSEN_STANDAARD;       // de gekozen tijd per intervalfoto (s)
+let verspringen = VERSPRINGEN_STANDAARD;   // het gekozen veelvoud van het foto-interval
+const VOORUIT = 4;               // zoveel volgende foto's alvast ophalen
+let weergave = "lijst";          // "lijst" of "dag"
+let film = [];                   // de opnames van de dag, de oudste eerst
+let plek = 0;                    // welke opname van de film in beeld is
+let speelt = false;
+let wekker = null;               // de timer naar de volgende opname
+let beurt = 0;                   // volgnummer: een foto die te laat binnenkomt telt niet meer
+let dagBegin = 0;                // middernacht van de gekozen dag (Unix-seconden)
+let voorraad = [];               // de alvast opgehaalde foto's (vasthouden, anders stopt het ophalen)
+
+const gebeurtenis = o => o.aanleiding !== "interval";
+
+// Een foto die samenvalt met een video van dezelfde camera doet in het dagoverzicht niet
+// mee (§5.6 punt 2): de video laat dat stuk van de dag al zien, en de tijdlijn hoort niet
+// dubbel te lopen. "Samenvallen" is: gemaakt tijdens de video. Een foto bij een gebeurtenis
+// valt ook weg als hij vlak vóór de video is gemaakt: een alarm maakt eerst de foto en
+// start dan de video. In de lijst blijven al deze foto's gewoon staan.
+const MARGE_VOOR_VIDEO = 5;      // s
+function zonderDubbel(lijst) {
+  const videos = lijst.filter(o => o.type === "video");
+  if (!videos.length) return lijst;
+  return lijst.filter(o => o.type !== "foto" || !videos.some(v =>
+    v.camera_id === o.camera_id
+    && o.ts <= v.ts + (v.duur || 0)
+    && o.ts >= v.ts - (gebeurtenis(o) ? MARGE_VOOR_VIDEO : 0)));
+}
+// Het foto-interval van een camera in seconden (uit brms.toml). Een camera die niet meer
+// in de configuratie staat, heeft er geen: dan 0, en wordt er niets overgeslagen.
+const fotoInterval = id => (CAMERAS.find(c => c.id === id) || {foto_interval: 0}).foto_interval;
+
+// Welke opname na die op plek `i` komt, met de keuze "Verspringen" (§5.6 punt 2, v0.91).
+// Geeft film.length als er geen meer is (einde van de dag).
+//
+// Bij 1× is dat gewoon de volgende. Bij een groter veelvoud worden intervalfoto's
+// overgeslagen tot er een is die ver genoeg in de tijd ligt. Dat gaat op tijd en niet op
+// aantal: ontbreken er foto's (camera even weg), dan blijft de sprong in de tijd gelijk.
+// De grens ligt een half interval vóór het hele veelvoud, omdat de tijdstippen van de
+// foto's een paar seconden schommelen (de tijd is die ná het ophalen van de foto).
+// Een foto bij een gebeurtenis en een video worden nooit overgeslagen: daar gaat het
+// overzicht juist om. Na zo'n gebeurtenis telt de sprong vanaf de gebeurtenis.
+function volgendePlek(i) {
+  const o = film[i];
+  if (!o || verspringen <= 1) return i + 1;
+  const grens = o.ts + (verspringen - 0.5) * fotoInterval(o.camera_id);
+  for (let j = i + 1; j < film.length; j++) {
+    const k = film[j];
+    if (k.type === "video" || gebeurtenis(k) || k.ts >= grens) return j;
+  }
+  return film.length;
+}
+
+// Vult de twee keuzelijsten. De tekst van "Verspringen" noemt de tijd die bij het
+// veelvoud hoort ("6 min (2×)"), uit het foto-interval van de gekozen camera (zonder
+// keuze: de eerste). Wordt opnieuw aangeroepen als er een andere camera gekozen wordt.
+function vulTempo() {
+  const getal = n => String(n).replace(".", ",");
+  el("verversen").replaceChildren(...VERVERSEN.map(s => new Option(getal(s.toFixed(1)) + " s", s)));
+  el("verversen").value = verversen;
+  const camera = liveCamera();
+  const interval = camera ? camera.foto_interval : 0;
+  // Hele minuten als "6 min", al het andere in seconden ("90 s").
+  const duur = s => s % 60 === 0 ? s / 60 + " min" : getal(s) + " s";
+  el("verspringen").replaceChildren(...VERSPRINGEN.map(n =>
+    new Option(interval ? duur(n * interval) + " (" + n + "×)" : n + "×", n)));
+  el("verspringen").value = verspringen;
+}
+
+// De plaats van een tijdstip op de tijdbalk, in procenten van de dag.
+const opBalk = ts => Math.min(100, Math.max(0, (ts - dagBegin) / 864)) + "%";
+
+async function laadFilm() {
+  const begin = new Date(el("dag").value + "T00:00:00");
+  if (isNaN(begin)) return;
+  const eind = new Date(begin); eind.setDate(eind.getDate() + 1);
+  dagBegin = Math.floor(begin / 1000);
+  // Alle opnames van de dag: de soort en de intervalfoto's zijn hier geen keuze.
+  const vraag = new URLSearchParams({van: dagBegin, tot: Math.floor(eind / 1000), alles: "1"});
+  if (el("camera").value) vraag.set("camera", el("camera").value);
+  const mijn = ++aanvraag;
+  pauze();
+  try {
+    const a = await fetch("/api/opnames?" + vraag);
+    if (!a.ok) throw new Error("fout " + a.status);
+    const d = await a.json();
+    if (mijn !== aanvraag) return;
+    const alles = d.opnames.reverse();   // het antwoord is van nieuw naar oud
+    film = zonderDubbel(alles);
+    const weg = alles.length - film.length;
+    toonTotalen(d.totalen);
+    plek = 0;
+    tekenBalk();
+    toonPlek();
+    // Vooraf zeggen wat afspelen kost: over de mobiele verbinding van de boot telt dat.
+    const bytes = film.reduce((som, o) => som + o.bytes, 0);
+    meld(film.length ? "Dagoverzicht: " + film.length + " opnames, samen " + grootte(bytes) + "."
+                       + (weg ? " " + weg + (weg === 1 ? " foto valt" : " foto's vallen")
+                                + " samen met een video en " + (weg === 1 ? "is" : "zijn")
+                                + " weggelaten." : "")
+                     : "");
+    if (d.vol) meld("Deze dag heeft meer opnames dan het dagoverzicht aankan; alleen de laatste "
+                    + film.length + " worden afgespeeld.");
+  } catch (e) {
+    if (mijn === aanvraag) meld("De opnames konden niet worden opgehaald (" + e.message + ").", true);
+  }
+}
+
+// De tijdbalk: het stuk van de dag waarin opnames zijn, en een streep per gebeurtenis.
+function tekenBalk() {
+  const balk = el("balk");
+  balk.replaceChildren();
+  if (!film.length) return;
+  const stuk = (klasse, ts) => { const d = document.createElement("div");
+    d.className = klasse; d.style.left = opBalk(ts); balk.append(d); return d; };
+  const bereik = stuk("bereik", film[0].ts);
+  bereik.style.right = "calc(100% - " + opBalk(film[film.length - 1].ts) + ")";
+  for (const o of film)
+    if (gebeurtenis(o)) {
+      const merk = stuk(o.type === "video" ? "merk video" : "merk", o.ts);
+      merk.title = tijd(o.ts) + " " + soort(o) + " (" + aanleiding(o.aanleiding) + ")";
+    }
+  stuk("wijzer", film[0].ts).id = "wijzer";
+}
+
+// Zet de opname op `plek` in beeld. Loopt het overzicht, dan gaat het vanzelf verder: bij
+// een foto na de vaste tijd, bij een video als die afgelopen is.
+function toonPlek() {
+  eindeLive();
+  const mijn = ++beurt;
+  clearTimeout(wekker);
+  const o = film[plek];
+  el("verder").hidden = !o || o.type !== "video";
+  el("vorig-beeld").disabled = plek <= 0;
+  el("volgend-beeld").disabled = plek >= film.length - 1;
+  el("speel").disabled = !film.length;
+  el("teller").textContent = film.length ? (plek + 1) + " / " + film.length : "";
+  if (!o) {
+    el("beeld").innerHTML = '<div class="leeg">Geen opnames op deze dag.</div>';
+    el("bij").hidden = true;
+    return;
+  }
+  el("bij").hidden = false;
+  el("bij").querySelector(".tijd").textContent = el("dag").value + " " + tijd(o.ts);
+  el("bij").querySelector(".rest").textContent =
+    cameraNaam(o.camera_id) + " · " + soort(o) + " · " + aanleiding(o.aanleiding);
+  if (el("wijzer")) el("wijzer").style.left = opBalk(o.ts);
+  const adres = "/opname/" + o.bestand;
+
+  if (o.type === "video") {
+    const video = document.createElement("video");
+    video.controls = true;
+    video.muted = true;           // er is geen geluid; zo mag de browser vanzelf afspelen
+    video.playsInline = true;
+    video.src = adres;
+    // Na de video verder met de volgende opname. Dat mag maar één keer gebeuren, en alleen
+    // als deze video nog in beeld is (mijn === beurt).
+    let klaar = false;
+    const door = () => {
+      if (klaar || mijn !== beurt) return;
+      klaar = true;
+      clearInterval(wacht);
+      if (speelt) volgende();
+    };
+    // Afgelopen, of niet af te spelen (bestand weg).
+    video.addEventListener("ended", door);
+    video.addEventListener("error", door);
+    // Vangnet: niet elke browser meldt het einde van elke video. Staat de video op zijn
+    // einde stil, dan geldt hij ook als afgelopen.
+    let laatst = -1;
+    const wacht = setInterval(() => {
+      if (mijn !== beurt) { clearInterval(wacht); return; }
+      const bijnaUit = isFinite(video.duration) && video.duration - video.currentTime < 0.5;
+      if (video.ended || (speelt && bijnaUit && video.currentTime === laatst)) door();
+      laatst = video.currentTime;
+    }, 1000);
+    // De knoppen van de video zelf horen bij het overzicht: start de gebruiker de video
+    // daar, dan loopt het overzicht (en gaat het na de video verder); zet hij hem daar op
+    // pauze, dan staat het overzicht stil.
+    video.addEventListener("play", () => {
+      if (mijn !== beurt || speelt) return;
+      speelt = true;
+      el("speel").textContent = "⏸ Pauze";
+    });
+    video.addEventListener("pause", () => {
+      // Aan het einde van een video meldt de browser ook een pauze; die telt niet.
+      const uit = video.ended || (isFinite(video.duration) && video.duration - video.currentTime < 0.5);
+      if (mijn !== beurt || !speelt || uit) return;
+      speelt = false;
+      el("speel").textContent = "▶ Afspelen";
+    });
+    el("beeld").replaceChildren(video);
+    if (speelt) video.play().catch(() => {});
+    return;
+  }
+
+  // Een foto: eerst ophalen, dan pas in beeld zetten. Zo blijft de vorige foto staan tot
+  // de nieuwe er is (geen zwart beeld ertussen) en begint de tijd pas te lopen als de
+  // foto er staat. Het overzicht wacht dus op een trage verbinding en slaat niets over.
+  // Staat er nog een video in beeld (overgeslagen met "verder"), dan stopt die meteen; hij
+  // blijft als stilstaand beeld staan tot de foto er is.
+  const oud = el("beeld").querySelector("video");
+  if (oud) oud.pause();
+  const foto = new Image();
+  foto.onload = () => {
+    if (mijn !== beurt) return;
+    let img = el("beeld").querySelector("img");
+    if (!img) { img = document.createElement("img"); el("beeld").replaceChildren(img); }
+    img.src = adres;
+    img.alt = "Foto van " + cameraNaam(o.camera_id) + " om " + tijd(o.ts);
+    zetVorm(foto);
+    // Een intervalfoto staat zo lang als bij "Verversen" gekozen is.
+    if (speelt) wekker = setTimeout(volgende, gebeurtenis(o) ? DUUR_GEBEURTENIS : verversen * 1000);
+  };
+  // Het bestand is er niet meer (bijvoorbeeld net opgeruimd): overslaan.
+  foto.onerror = () => { if (mijn === beurt && speelt) volgende(); };
+  foto.src = adres;
+  // De volgende foto's alvast ophalen terwijl deze in beeld is: de foto's die het
+  // overzicht hierna toont, dus met de gekozen sprong (wat overgeslagen wordt, wordt ook
+  // niet opgehaald).
+  voorraad = [foto];
+  for (let n = 0, j = volgendePlek(plek); n < VOORUIT && j < film.length; n++, j = volgendePlek(j))
+    if (film[j].type === "foto") {
+      const alvast = new Image();
+      alvast.src = "/opname/" + film[j].bestand;
+      voorraad.push(alvast);
+    }
+}
+
+// Verder naar de volgende opname van het overzicht (met de gekozen sprong).
+function volgende() {
+  const naar = volgendePlek(plek);
+  if (naar >= film.length) { pauze(); return; }       // einde van de dag
+  plek = naar;
+  toonPlek();
+}
+
+function speel() {
+  if (!film.length) return;
+  // Aan het einde (er komt niets meer na deze opname): opnieuw van voren.
+  if (volgendePlek(plek) >= film.length) plek = 0;
+  speelt = true;
+  el("speel").textContent = "⏸ Pauze";
+  // Een video die op pauze stond gaat verder waar hij was; al het andere begint opnieuw.
+  const video = el("beeld").querySelector("video");
+  if (video && film[plek].type === "video" && !video.ended) video.play().catch(() => {});
+  else toonPlek();
+}
+
+function pauze() {
+  speelt = false;
+  clearTimeout(wekker);
+  el("speel").textContent = "▶ Afspelen";
+  const video = el("beeld").querySelector("video");
+  if (video) video.pause();
+}
+
+// Eén opname terug of verder; het afspelen stopt dan.
+function verspring(naar) {
+  if (naar < 0 || naar >= film.length) return;
+  pauze();
+  plek = naar;
+  toonPlek();
+}
+
+function zetWeergave(nieuw) {
+  weergave = nieuw === "dag" ? "dag" : "lijst";
+  el("weergave").value = weergave;
+  pauze();
+  for (const e of document.querySelectorAll(".alleen-lijst")) e.hidden = weergave !== "lijst";
+  for (const e of document.querySelectorAll(".alleen-dag")) e.hidden = weergave !== "dag";
+  zetLiveKnop();
+  try { localStorage.setItem("brms-opnames-weergave", weergave); } catch (e) { /* mag mislukken */ }
+  gekozen = null;
+  meld("");
+  laad();
+}
+
+// --- opdrachten ------------------------------------------------------------------------
+async function opdracht(adres, inhoud) {
+  const a = await fetch(adres, {method: "POST", headers: {"Content-Type": "application/json"},
+                                body: JSON.stringify(inhoud)});
+  const d = await a.json().catch(() => ({}));
+  if (!a.ok) throw new Error(d.fout || "fout " + a.status);
+  return d;
+}
+
+async function verwijder() {
+  const lijst = opnames.filter(o => geselecteerd.has(sleutel(o))).map(o => [o.camera_id, o.ts]);
+  try {
+    await opdracht("/api/opnames/verwijder", {opnames: lijst});
+    meld(lijst.length + " opnames worden verwijderd …");
+    geselecteerd.clear();
+    // De opslag-service verwijdert; kort daarna staat het in de database.
+    setTimeout(laad, 1000);
+    setTimeout(() => { laad(); meld(""); }, 4000);
+  } catch (e) { meld("Verwijderen is niet gelukt: " + e.message, true); }
+  toonKnoppen();
+}
+
+// De opnames van het laatste uur die op verzoek of bij een alarm zijn gemaakt, voor één
+// camera en één soort. Hiermee herkent de pagina de opname die zij zelf net gevraagd heeft.
+async function recent(camera, type) {
+  const nu = Math.floor(Date.now() / 1000);
+  const vraag = new URLSearchParams({van: nu - 3600, tot: nu + 3600, camera: camera.id, type, interval: "0"});
+  const a = await fetch("/api/opnames?" + vraag);
+  if (!a.ok) throw new Error("fout " + a.status);
+  return (await a.json()).opnames;
+}
+
+// Wacht tot er een opname op verzoek bij is gekomen die nog niet in `bekend` staat; kijkt
+// elke seconde, hooguit `seconden` lang. Geeft de opname, of null als hij niet komt.
+async function wachtOpNieuwe(camera, type, bekend, seconden) {
+  for (let i = 0; i < seconden; i++) {
+    await new Promise(r => setTimeout(r, 1000));
+    const nieuw = (await recent(camera, type))
+      .find(o => !bekend.has(sleutel(o)) && o.aanleiding === "handmatig");
+    if (nieuw) return nieuw;
+  }
+  return null;
+}
+
+// --- live-beeld (§5.7 punt 18) -----------------------------------------------------------
+let live = null;          // de camera waarvan het live-beeld loopt, of null
+let liveWekker = null;    // de timer die het live-beeld na MAX_LIVE stopt
+let liveTik = null;       // elke seconde: het bijschrift bijwerken
+let livePc = null;        // de WebRTC-verbinding met go2rtc (RTCPeerConnection)
+let liveBegin = 0;        // wanneer het live-beeld gestart is (ms)
+let laatsteBeeld = 0;     // wanneer het laatste live-beeld binnenkwam (ms); 0 = nog geen
+let beeldenGeteld = 0;    // hoeveel beelden de browser tot nu toe heeft getoond
+const LIVE_WACHT = 10;    // s: zo lang wachten op het eerste beeld
+const LIVE_STIL = 15;     // s: zo lang zonder nieuw beeld, dan stopt het live-beeld
+let videoTot = 0;         // tot wanneer de video-opname loopt (ms), of 0
+const bezig = {foto: false, video: false};   // loopt er een opname op verzoek?
+let richtBezig = false;   // loopt er een richtstap? Dan zijn de richtknoppen uitgeschakeld
+
+// De camera voor het live-beeld: de gekozen camera, of anders de eerste.
+const liveCamera = () => CAMERAS.find(c => c.id === el("camera").value) || CAMERAS[0];
+
+function zetLiveKnop() {
+  const camera = live || liveCamera();
+  el("live").textContent = live ? "■ Stop live" : "Live camera";
+  el("live").disabled = !live && !(camera && camera.live);
+  el("live").title = el("live").disabled
+    ? "Deze camera heeft geen live-beeld (geen video_url in brms.toml)"
+    : "Het live-beeld van de camera";
+  el("live-knoppen").hidden = !live;
+  el("live-foto").disabled = bezig.foto;
+  el("live-video").disabled = bezig.video || !(camera && camera.video);
+  // De richtknoppen: alleen tijdens het live-beeld van een camera die kan bewegen, en
+  // uitgeschakeld zolang een stap loopt (§5.7 punt 19).
+  el("richt-knoppen").hidden = !(live && live.richten);
+  for (const knop of el("richt-knoppen").children) knop.disabled = richtBezig;
+  // Bladeren door de opnames hoort niet bij het live-beeld.
+  el("ouder").hidden = el("nieuwer").hidden = !!live || weergave !== "lijst";
+}
+
+// Het bijschrift onder het live-beeld: of er beeld is, en tijdens een video-opname de
+// resterende tijd. Zo is te zien dat het beeld stilstaat als de camera niets meer stuurt.
+function liveBijschrift() {
+  if (!live) return;
+  const rest = Math.ceil((videoTot - Date.now()) / 1000);
+  const stil = laatsteBeeld ? Math.round((Date.now() - laatsteBeeld) / 1000) : 0;
+  el("bij").querySelector(".tijd").textContent = "Live";
+  el("bij").querySelector(".rest").textContent = live.naam
+    + (!laatsteBeeld ? " · verbinden, wacht op het eerste beeld …"
+       : stil >= 4 ? " · geen nieuw beeld sinds " + stil + " s" : "")
+    + (rest > 0 ? " · ● video-opname loopt, nog " + rest + " s" : "");
+}
+
+// Vraagt het live-beeld aan en koppelt het aan het videovak (§5.7 punt 18).
+//
+// WebRTC werkt met een aanbod en een antwoord: de browser beschrijft wat hij wil ontvangen
+// (alleen video), go2rtc antwoordt met hoe het de video stuurt en op welke adressen van de
+// Pi het te bereiken is. De webservice geeft beide door; daarna maakt de browser zelf de
+// verbinding met go2rtc en komt de video binnen.
+async function verbindLive(camera, video, pc) {
+  pc.addTransceiver("video", {direction: "recvonly"});     // alleen ontvangen, geen geluid
+  pc.addEventListener("track", e => {
+    video.srcObject = e.streams[0] || new MediaStream([e.track]);
+  });
+  await pc.setLocalDescription(await pc.createOffer());
+  // Even wachten tot de browser zijn eigen adressen kent; die gaan mee in het aanbod.
+  // Hooguit 2 s: go2rtc heeft ze niet nodig om bereikbaar te zijn.
+  await new Promise(klaar => {
+    if (pc.iceGatheringState === "complete") { klaar(); return; }
+    pc.addEventListener("icegatheringstatechange",
+                        () => { if (pc.iceGatheringState === "complete") klaar(); });
+    setTimeout(klaar, 2000);
+  });
+  if (pc.signalingState === "closed") return;               // intussen gestopt
+  const a = await fetch("/live/" + encodeURIComponent(camera.id),
+                        {method: "POST", headers: {"Content-Type": "application/sdp"},
+                         body: pc.localDescription.sdp, cache: "no-store"});
+  if (!a.ok) {
+    const d = await a.json().catch(() => ({}));
+    throw new Error(d.fout || "fout " + a.status);
+  }
+  const antwoord = await a.text();
+  if (pc.signalingState === "closed") return;
+  await pc.setRemoteDescription({type: "answer", sdp: antwoord});
+}
+
+// Elke seconde: tellen hoeveel beelden er zijn binnengekomen. Zo weet de pagina of er
+// beeld is, en of het stilgevallen is (de camera stuurt niets meer: de verbinding met
+// go2rtc blijft dan gewoon bestaan). Daarna het bijschrift bijwerken.
+async function liveKijk() {
+  const pc = livePc, camera = live;
+  if (!pc || !camera) return;
+  try {
+    let n = 0;
+    (await pc.getStats()).forEach(s => {
+      if (s.type === "inbound-rtp" && s.kind === "video") n = s.framesDecoded || 0;
+    });
+    if (pc !== livePc) return;                              // intussen gestopt
+    if (n > beeldenGeteld) { beeldenGeteld = n; laatsteBeeld = Date.now(); }
+  } catch (e) { /* de verbinding is net gesloten */ }
+  const nu = Date.now();
+  if (!laatsteBeeld && nu - liveBegin > LIVE_WACHT * 1000) {
+    stopLive();
+    meld("Het live-beeld van " + camera.naam + " komt niet door: er is na " + LIVE_WACHT
+         + " s nog geen beeld. Is poort 8555 van de Pi bereikbaar (thuisnetwerk of Tailscale)?", true);
+    return;
+  }
+  if (laatsteBeeld && nu - laatsteBeeld > LIVE_STIL * 1000) {
+    stopLive();
+    meld("Het live-beeld van " + camera.naam + " is gestopt: de camera stuurt geen beeld meer. "
+         + "Start het opnieuw om verder te kijken.", true);
+    return;
+  }
+  liveBijschrift();
+}
+
+function startLive() {
+  const camera = liveCamera();
+  if (!camera || !camera.live) return;
+  if (!window.RTCPeerConnection) {
+    meld("Deze browser kan geen live-beeld tonen (geen WebRTC).", true);
+    return;
+  }
+  pauze();                      // een lopend dagoverzicht staat stil zolang er live gekeken wordt
+  live = camera;
+  gekozen = null;
+  liveBegin = Date.now();
+  laatsteBeeld = 0;
+  beeldenGeteld = 0;
+  for (const tr of el("rijen").rows) tr.classList.remove("gekozen");
+  const video = document.createElement("video");
+  // Vanzelf afspelen mag in elke browser alleen zonder geluid, en op een iPhone alleen
+  // "in de pagina" (niet schermvullend). Er is geen geluid, dus dat kost niets.
+  video.muted = true;
+  video.autoplay = true;
+  video.playsInline = true;
+  video.setAttribute("aria-label", "Live-beeld van " + camera.naam);
+  // Het vak krijgt de vorm van het camerabeeld zodra die bekend is.
+  video.addEventListener("resize", () => {
+    if (video.videoWidth && video.videoHeight)
+      el("beeld").style.aspectRatio = video.videoWidth + " / " + video.videoHeight;
+  });
+  el("beeld").replaceChildren(video);
+  el("bij").hidden = false;
+  liveBijschrift();
+  liveTik = setInterval(liveKijk, 1000);
+  // Geen hulp van een server op internet (iceServers leeg): de browser bereikt de Pi
+  // rechtstreeks, via het netwerk of via Tailscale.
+  const pc = livePc = new RTCPeerConnection({iceServers: []});
+  pc.addEventListener("connectionstatechange", () => {
+    if (pc !== livePc || pc.connectionState !== "failed") return;
+    stopLive();
+    meld("De verbinding voor het live-beeld van " + camera.naam + " is verbroken. "
+         + "Start het opnieuw om verder te kijken.", true);
+  });
+  verbindLive(camera, video, pc).catch(e => {
+    if (pc !== livePc) return;            // zelf gestopt: geen fout
+    stopLive();
+    meld("Het live-beeld van " + camera.naam + " is niet beschikbaar: " + e.message + ".", true);
+  });
+  // Vanzelf stoppen: een vergeten tabblad mag de databundel van de boot niet leegtrekken.
+  // De pagina bewaakt dit zelf; de webservice kan de video niet afbreken.
+  liveWekker = setTimeout(() => {
+    stopLive();
+    meld("Het live-beeld is na " + Math.round(MAX_LIVE / 60) + " minuten gestopt om data te "
+         + "sparen. Start het opnieuw om verder te kijken.");
+  }, MAX_LIVE * 1000);
+  meld("");
+  zetLiveKnop();
+}
+
+// Het live-beeld is voorbij: de verbinding sluiten. Wat er daarna in het fotovak komt,
+// bepaalt de aanroeper.
+function eindeLive() {
+  if (!live) return;
+  clearTimeout(liveWekker);
+  clearInterval(liveTik);
+  // De verbinding met go2rtc sluiten; is dit de laatste kijker, dan verbreekt go2rtc zijn
+  // verbinding met de camera.
+  if (livePc) { livePc.close(); livePc = null; }
+  const video = el("beeld").querySelector("video");
+  if (video && video.srcObject) video.srcObject = null;
+  live = null;
+  zetLiveKnop();
+}
+
+// Stoppen en terug naar de lijst of het dagoverzicht; die wordt opnieuw opgehaald, zodat
+// de opnames van zojuist erin staan.
+function stopLive() {
+  eindeLive();
+  gekozen = null;
+  laad();
+}
+
+// "Foto" of "Video" tijdens het live-beeld: de camera-reader maakt de opname en slaat hem
+// op; het live-beeld loopt door. De pagina meldt wanneer de opname is opgeslagen.
+async function liveOpname(type) {
+  const camera = live;
+  if (!camera || bezig[type]) return;
+  bezig[type] = true;
+  zetLiveKnop();
+  const naam = type === "foto" ? "Foto" : "Video";
+  try {
+    // Wat er al is, vóór de opdracht: alles wat daarna bijkomt is de gevraagde opname.
+    const bekend = new Set((await recent(camera, type)).map(sleutel));
+    await opdracht("/api/opnames/nu", {camera_id: camera.id, type});
+    let nieuw;
+    if (type === "foto") {
+      meld("Foto wordt gemaakt …");
+      nieuw = await wachtOpNieuwe(camera, type, bekend, 15);
+    } else {
+      // De video staat er pas als de opname klaar is; het bijschrift telt af.
+      const duur = Math.round(camera.video_duur);
+      videoTot = Date.now() + duur * 1000;
+      meld("Video-opname gestart (" + duur + " s).");
+      liveBijschrift();
+      await new Promise(r => setTimeout(r, Math.max(0, duur - 2) * 1000));
+      nieuw = await wachtOpNieuwe(camera, type, bekend, 45);
+    }
+    if (nieuw) {
+      // De nieuwe opname meteen in de lijst zetten; het live-beeld loopt door. Ook als het
+      // live-beeld intussen gestopt is (een video is pas na afloop klaar). Het dagoverzicht
+      // heeft geen lijst; dat wordt bijgewerkt als het live-beeld stopt.
+      // Eerst de lijst, dan de melding: bij een volle lijst zet laadLijst zelf een melding.
+      if (weergave === "lijst") await laadLijst();
+      meld(naam + " opgeslagen (" + tijd(nieuw.ts) + ", " + grootte(nieuw.bytes) + ").");
+    }
+    else meld("De " + type + " is niet binnengekomen"
+              + (type === "video" ? " (liep er al een video-opname, bijvoorbeeld door een alarm? "
+                                    + "Dan wordt een tweede genegeerd)" : "")
+              + ". De reden staat in het log van de camera-reader (journalctl -u brms-camera).", true);
+  } catch (e) { meld("De opdracht is niet gelukt: " + e.message, true); }
+  if (type === "video") videoTot = 0;
+  bezig[type] = false;
+  zetLiveKnop();
+}
+
+// Een klik op een richtknop (§5.7 punt 19): de camera één stap bewegen. De pagina stuurt
+// alleen de richting; de camera-reader op de Pi beweegt de camera en stopt hem na de stap
+// (ook als deze pagina intussen de verbinding verliest). Zolang de stap loopt, zijn de
+// knoppen uitgeschakeld: de camera-reader negeert een opdracht tijdens een lopende stap.
+// Of de camera beweegt, laat het live-beeld zien; een fout bij de camera zelf staat in
+// het log van de camera-reader.
+async function richt(richting) {
+  const camera = live;
+  if (!camera || !camera.richten || richtBezig) return;
+  richtBezig = true;
+  zetLiveKnop();
+  try {
+    await opdracht("/richt/" + encodeURIComponent(camera.id), {richting});
+    await new Promise(r => setTimeout(r, camera.richt_stap * 1000));
+  } catch (e) { meld("Het richten is niet gelukt: " + e.message, true); }
+  richtBezig = false;
+  zetLiveKnop();
+}
+
+// --- dag kiezen ------------------------------------------------------------------------
+function zetDag(d) { el("dag").value = datum(d); gekozen = null; geselecteerd.clear(); laad(); }
+function schuif(dagen) {
+  const d = new Date(el("dag").value + "T00:00:00");
+  if (isNaN(d)) return;
+  d.setDate(d.getDate() + dagen);
+  zetDag(d);
+}
+
+// --- start -----------------------------------------------------------------------------
+document.body.classList.toggle("een-camera", CAMERAS.length <= 1);
+el("camera").parentElement.hidden = CAMERAS.length <= 1;
+el("camera").add(new Option("alle camera's", ""));
+for (const c of CAMERAS) el("camera").add(new Option(c.naam, c.id));
+// Zonder camera in de configuratie valt er niets op te nemen.
+zetLiveKnop();
+if (!CAMERAS.length) meld("Er is geen camera ingesteld in brms.toml ([[camera]]).");
+
+el("vorige").addEventListener("click", () => schuif(-1));
+el("volgende").addEventListener("click", () => schuif(1));
+el("vandaag").addEventListener("click", () => zetDag(new Date()));
+el("dag").addEventListener("change", () => { gekozen = null; geselecteerd.clear(); laad(); });
+for (const id of ["camera", "type", "interval"])
+  // vulTempo: een andere camera kan een ander foto-interval hebben.
+  el(id).addEventListener("change", () => { gekozen = null; laad(); zetLiveKnop(); vulTempo(); });
+el("ouder").addEventListener("click", () => stap(1));
+el("nieuwer").addEventListener("click", () => stap(-1));
+el("alles").addEventListener("click", () => { for (const o of opnames) geselecteerd.add(sleutel(o)); toonLijst(); });
+el("geen").addEventListener("click", () => { geselecteerd.clear(); toonLijst(); });
+el("verwijder").addEventListener("click", () => {
+  el("vraag").textContent = geselecteerd.size + " opnames verwijderen? Dit kan niet ongedaan worden.";
+  el("verwijder").hidden = true;
+  el("zeker").hidden = false;
+});
+el("nee").addEventListener("click", toonKnoppen);
+el("ja").addEventListener("click", verwijder);
+el("live").addEventListener("click", () => live ? stopLive() : startLive());
+el("live-foto").addEventListener("click", () => liveOpname("foto"));
+el("live-video").addEventListener("click", () => liveOpname("video"));
+// De richting van elke richtknop staat in de knop zelf (data-richting).
+for (const knop of el("richt-knoppen").children)
+  knop.addEventListener("click", () => richt(knop.dataset.richting));
+// Pijltjes bladeren door de opnames, behalve als de datum of een keuzelijst de invoer heeft.
+document.addEventListener("keydown", e => {
+  if (["INPUT", "SELECT", "VIDEO"].includes(document.activeElement.tagName)) return;
+  if (weergave === "dag") {
+    // In het dagoverzicht: pijltjes één opname terug of verder, de spatiebalk speelt of
+    // pauzeert.
+    if (e.key === "ArrowLeft") verspring(plek - 1);
+    if (e.key === "ArrowRight") verspring(plek + 1);
+    if (e.key === " " && document.activeElement.tagName !== "BUTTON") {
+      e.preventDefault();
+      speelt ? pauze() : speel();
+    }
+    return;
+  }
+  if (e.key === "ArrowLeft") stap(1);
+  if (e.key === "ArrowRight") stap(-1);
+});
+
+// Het dagoverzicht.
+el("weergave").addEventListener("change", () => zetWeergave(el("weergave").value));
+el("speel").addEventListener("click", () => speelt ? pauze() : speel());
+el("vorig-beeld").addEventListener("click", () => verspring(plek - 1));
+el("volgend-beeld").addEventListener("click", () => verspring(plek + 1));
+// "verder": de video overslaan; het overzicht loopt door als het liep.
+el("verder").addEventListener("click", volgende);
+// De twee keuzelijsten voor het tempo (§5.6 punt 2, v0.91). Een nieuwe keuze geldt vanaf
+// de volgende foto; het afspelen loopt door. De keuze wordt in deze browser onthouden.
+// Een bewaarde waarde die niet (meer) in de lijst staat, telt niet: dan de standaard.
+try {
+  const v = Number(localStorage.getItem("brms-opnames-verversen"));
+  const s = Number(localStorage.getItem("brms-opnames-verspringen"));
+  if (VERVERSEN.includes(v)) verversen = v;
+  if (VERSPRINGEN.includes(s)) verspringen = s;
+} catch (e) { /* geen opslag: de standaardwaarden */ }
+vulTempo();
+el("verversen").addEventListener("change", () => {
+  verversen = Number(el("verversen").value);
+  try { localStorage.setItem("brms-opnames-verversen", verversen); } catch (e) { /* mag mislukken */ }
+});
+el("verspringen").addEventListener("change", () => {
+  verspringen = Number(el("verspringen").value);
+  try { localStorage.setItem("brms-opnames-verspringen", verspringen); } catch (e) { /* mag mislukken */ }
+});
+// Een klik op de tijdbalk springt naar de eerste opname vanaf dat tijdstip.
+el("balk").addEventListener("click", e => {
+  if (!film.length) return;
+  const vak = el("balk").getBoundingClientRect();
+  const ts = dagBegin + (e.clientX - vak.left) / vak.width * 86400;
+  const i = film.findIndex(o => o.ts >= ts);
+  const doel = i < 0 ? film.length - 1 : i;
+  // Liep het overzicht, dan loopt het vanaf daar door.
+  plek = doel;
+  toonPlek();
+});
+
+el("dag").value = datum(new Date());
+// De laatst gekozen weergave onthouden (alleen in deze browser).
+let bewaard = "lijst";
+try { bewaard = localStorage.getItem("brms-opnames-weergave") || "lijst"; } catch (e) { /* geen opslag */ }
+zetWeergave(bewaard);
+</script>
+{% endblock %}

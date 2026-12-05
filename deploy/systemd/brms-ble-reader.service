@@ -1,0 +1,31 @@
+# systemd-service voor de BLE-reader (ARCHITECTURE.md §3.1, §5.2.1).
+#
+# Dit is een sjabloon: deploy/install.sh en deploy/update.sh vullen @BRMS@ (de projectmap,
+# bijv. /home/pi/BRMS) en @GEBRUIKER@ (bijv. pi) in en zetten het resultaat in
+# /etc/systemd/system/.
+
+[Unit]
+Description=BRMS BLE-reader (Bluetooth-sensoren -> MQTT)
+# Broker en Bluetooth eerst starten (§3.1 punt 6). 'Wants' i.p.v. 'Requires': valt de
+# broker weg, dan blijft de reader draaien (en gooit metingen weg tot de broker terug is).
+Wants=mosquitto.service bluetooth.service
+After=mosquitto.service bluetooth.service
+
+[Service]
+# Draait als de beheerder van de Pi (§10.1 punt 5); groep 'bluetooth' geeft toegang tot BlueZ.
+User=@GEBRUIKER@
+Environment=PYTHONPATH=@BRMS@
+WorkingDirectory=@BRMS@
+ExecStart=@BRMS@/.venv/bin/python -m brms ble-reader
+# Altijd opnieuw starten na een crash of fout, na 5 s (§3.1 punt 1).
+Restart=always
+RestartSec=5
+
+# Beperkingen: de reader hoeft nergens te schrijven. Systeem en home zijn alleen-lezen.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

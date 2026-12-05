@@ -1,0 +1,937 @@
+{#
+  Grafiekenpagina van BRMS (ARCHITECTURE.md §5.6 punt 4).
+
+  De gebruiker voegt zelf grafieken toe met de knop "+ Grafiek". Een grafiek heeft één
+  bron, te kiezen (en later te wijzigen) met de keuzelijst linksboven in de grafiek (v0.62):
+    live      /api/live      de metingen zoals ze nu over de MQTT-bus gaan
+    database  /api/historie  wat de opslag heeft weggeschreven (per 5 minuten)
+  Per grafiek kiest hij een sensor en een grootheid en voegt die als reeks toe; een grafiek
+  kan reeksen van meerdere sensoren en grootheden bevatten.
+
+  Met "eerder" en "later" schuift het venster van een grafiek: bij de database over de
+  opgeslagen rijen, bij live over de metingen die de webservice nog in het geheugen heeft.
+  Een stap is een derde van het venster of de periode, en bij "laatste 50 / 100 metingen"
+  de helft (v0.101): zo blijft een deel van het vorige beeld staan. Een eerder
+  live-venster staat stil; "nu" laat de grafiek weer meelopen.
+
+  Grootheden met een verschillende eenheid (°C en %) krijgen binnen de grafiek elk een
+  eigen strook met een eigen verticale as, onder elkaar op dezelfde tijdas. Twee schalen
+  door elkaar in één vlak zijn niet af te lezen.
+
+  Alarmen (§5.5.3 punt 9): geldt voor een reeks een alarmregel met een grens, dan staat de
+  grens als streeplijn in de grafiek (de herstelgrens als stippellijn). De perioden waarin
+  een alarm actief was, zijn gearceerd.
+
+  De bootgrafiek (§5.6 "Bootpagina" punt 6): een klik op een waarde op de bootpagina opent
+  deze pagina met ?sensor=<id>&grootheid=<naam>; die reeks komt in één grafiek bovenaan,
+  die blijft staan tot de gebruiker hem sluit.
+
+  De indeling (welke grafieken, welke reeksen) wordt in de browser onthouden.
+  Chart.js komt uit static/ (geen CDN): de pagina werkt ook zonder internet.
+
+  De bovenbalk, het menu en de kleuren komen uit het gedeelde sjabloon (basis.html) en
+  static/brms.css; hier staat alleen wat bij de grafieken hoort.
+#}
+{% extends "basis.html" %}
+
+{% block stijl %}
+<style>
+  /* Op deze pagina is de statusregel er alleen voor fouten. */
+  #status { color: var(--fout); }
+  #leeg { color: var(--zacht); padding: 24px 2px; }
+  .grafiek { background: var(--vlak); border: 1px solid var(--rand); border-radius: 12px;
+             padding: 10px 12px; margin-bottom: 14px; box-shadow: var(--schaduw); }
+  /* De bootgrafiek (§5.6 "Bootpagina" punt 6): de grafiek waarin de waarden komen die op
+     de bootpagina zijn aangeklikt. Een regel erboven zegt wat het is; verder is het een
+     gewone grafiek. */
+  .grafiek.boot { border-color: var(--accent); }
+  .grafiek.boot::before { content: "Bootgrafiek: de waarden die je op de bootpagina hebt aangeklikt";
+                          display: block; margin-bottom: 6px; font-size: 13px; color: var(--zacht); }
+  .bron { font-weight: 600; margin-right: 4px; }
+  /* De legenda staat in kolommen van gelijke breedte (v0.61), niet als doorlopende tekst
+     die afbreekt: de plaats van een reeks hangt zo niet af van de lengte van de waarden,
+     en de teksten verspringen niet als een waarde of tijd verandert. Er passen zoveel
+     kolommen als de breedte toelaat; een te lange naam wordt afgekapt met "…". */
+  .legenda { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr));
+             gap: 4px 14px; margin-bottom: 4px; min-height: 1.4em; }
+  .legenda .reeks { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+  .legenda i { flex: none; width: 14px; height: 3px; border-radius: 2px; display: inline-block; }
+  .legenda .naam { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* Cijfers van gelijke breedte, zodat een waarde niet breder of smaller wordt. */
+  .legenda .waarde { flex: none; color: var(--zacht); font-variant-numeric: tabular-nums; }
+  /* De korte vorm van het tijdstip (de leeftijd) is er alleen op een smal scherm. */
+  .legenda .smal { display: none; }
+  /* De legenda op een telefoon (v0.61, kolommen v0.62): de korte vorm, alleen de
+     sensornaam, de waarde met eenheid en de leeftijd, bijvoorbeeld "buiten · 19,2 °C (-1m)".
+     De grootheid en het tijdstip met seconden vallen weg; de eenheid en de kleur van het
+     streepje zeggen welke grootheid het is. Met de lange vorm past het niet op het scherm.
+     Een telefoon wordt op twee manieren herkend:
+       rechtop  het scherm is smal (hooguit 640 px breed, zoals elders in het web);
+       liggend  het scherm is breder dan 640 px maar laag (hooguit 500 px hoog).
+     Rechtop staat er één reeks per regel, liggend twee kolommen (de regel hieronder). */
+  @media (max-width: 640px), (orientation: landscape) and (max-height: 500px) {
+    .legenda { grid-template-columns: minmax(0, 1fr); }
+    .legenda .grootheid, .legenda .breed { display: none; }
+    .legenda .smal { display: inline; }
+    .legenda .waarde::before { content: "· "; }
+  }
+  /* Liggend: twee kolommen. Staat ná de regel hierboven, zodat hij ook wint op een kleine
+     telefoon die liggend smaller is dan 640 px. */
+  @media (orientation: landscape) and (max-height: 500px) {
+    .legenda { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .melding, .uitleg { color: var(--zacht); font-size: 13px; min-height: 1.3em; }
+  .uitleg { min-height: 0; }
+  .uitleg i { display: inline-block; vertical-align: middle; margin: 0 5px 0 0; }
+  .uitleg i.vlak { width: 14px; height: 10px; background: var(--fout); opacity: .18; }
+  .uitleg i.streep { width: 16px; border-top: 2px dashed var(--zacht); }
+  .uitleg i.stippel { width: 16px; border-top: 1px dotted var(--zacht); }
+  .uitleg span { margin-right: 14px; white-space: nowrap; }
+  .doek { position: relative; height: 240px; }
+  /* Smal scherm: de keuzelijsten van een grafiek elk op de volle breedte, zodat ze met
+     een vinger te bedienen zijn. */
+  @media (max-width: 640px) {
+    .toevoegen label { flex: 1 1 100%; display: flex; align-items: center; gap: 8px; }
+    .toevoegen label select { flex: 1 1 auto; min-width: 0; }
+    .toevoegen .voegtoe { flex: 1 1 100%; }
+    /* De kop van een grafiek op een smal scherm (v0.56), in twee regels:
+         regel 1: de bron links, het kruisje (sluiten) helemaal rechts;
+         regel 2: de keuzelijst, met de drie bladerknoppen ernaast.
+       De bron krijgt bijna de hele breedte, zodat alleen het kruisje er nog naast past en
+       de keuzelijst naar de volgende regel gaat. Zonder dit schoof het kruisje naar de
+       laatste regel, achter de knoppen. De volgorde wordt hier met `order` gezet; in de
+       pagina zelf blijft het kruisje het laatste element (breed scherm: uiterst rechts). */
+    .grafiek .kop .bron { order: 0; flex: 1 1 calc(100% - 60px); margin-right: 0; }
+    .grafiek .kop .weg { order: 1; font-size: 20px; padding: 8px; }
+    .grafiek .kop .ruimte { display: none; }
+    .grafiek .kop select { order: 2; flex: 1 1 0; min-width: 0; }
+    .grafiek .kop .pijl { order: 3; }
+  }
+</style>
+{% endblock %}
+
+{% block inhoud %}
+  <div class="rij">
+    {# Eén knop (v0.62); de bron (live of database) kiest de gebruiker in de grafiek zelf. #}
+    <button id="plus" class="hoofd">+ Grafiek</button>
+  </div>
+  <p id="status"></p>
+  <p id="leeg" hidden>Nog geen grafieken. Voeg er een toe met de knop hierboven en kies in de grafiek de
+    bron: “live” toont de metingen van de MQTT-bus, “database” de opgeslagen historie.</p>
+  <div id="grafieken"></div>
+
+<!-- Sjabloon van één grafiek; wordt voor elke grafiek gekopieerd. -->
+<template id="sjabloon">
+  <section class="grafiek">
+    <div class="rij kop">
+      {# De bron van de grafiek, linksboven (v0.62). Ook te wijzigen als er al reeksen in
+         de grafiek staan: die blijven staan en worden opnieuw getekend uit de nieuwe bron. #}
+      <select class="bron" title="Waar de grafiek zijn gegevens vandaan haalt" aria-label="Bron van de grafiek">
+        <option value="live">Live (MQTT-bus)</option>
+        <option value="database">Database</option>
+      </select>
+      <select class="venster" title="Welk deel van de live-metingen de grafiek toont">
+        <option value="n50">laatste 50 metingen</option>
+        <option value="n100">laatste 100 metingen</option>
+        <option value="t600">laatste 10 minuten</option>
+        <option value="t1800">laatste 30 minuten</option>
+        <option value="t3600">laatste uur</option>
+        <option value="t10800">laatste 3 uur</option>
+        <option value="t21600">laatste 6 uur</option>
+        <option value="t43200">laatste 12 uur</option>
+        <option value="t86400">laatste 24 uur</option>
+      </select>
+      <select class="periode" title="Lengte van de periode uit de database">
+        <option value="3600">1 uur</option>
+        <option value="21600">6 uur</option>
+        <option value="86400">24 uur</option>
+        <option value="259200">3 dagen</option>
+        <option value="604800">7 dagen</option>
+        <option value="2592000">1 maand</option>
+      </select>
+      {# De bladerknoppen eerder / later / nu, als pictogram (v0.56). #}
+      {% include "_bladeren.html" %}
+      <span class="ruimte"></span>
+      <button class="kaal weg" title="Deze grafiek verwijderen">✕</button>
+    </div>
+    <div class="rij toevoegen">
+      <label>Sensor <select class="sensor"></select></label>
+      <label>Grootheid <select class="grootheid"></select></label>
+      <button class="voegtoe">Toevoegen</button>
+    </div>
+    <div class="legenda"></div>
+    <div class="doek"><canvas></canvas></div>
+    <div class="melding"></div>
+    <div class="uitleg" hidden>
+      <span><i class="vlak"></i>alarm actief</span>
+      <span><i class="streep"></i>alarmgrens</span>
+      <span><i class="stippel"></i>herstelgrens</span>
+    </div>
+  </section>
+</template>
+{% endblock %}
+
+{% block script %}
+<script src="{{ url_for('static', filename='chart.umd.min.js') }}"></script>
+<script>
+// Uit de configuratie van de Pi: de sensoren met de grootheden die ze leveren, en per
+// grootheid de eenheid en de soort (§5.3.3).
+const SENSOREN = {{ sensoren | tojson }};
+const GROOTHEDEN = {{ grootheden | tojson }};
+// De alarmregels per sensor en grootheid (§5.5.3): {sensor-ID: {grootheid: [regel, ...]}}.
+const REGELS = {{ regels | tojson }};
+const regelsVan = r => (REGELS[r.sensor] || {})[r.grootheid] || [];
+
+// Het starttijdstip van de webservice waar deze pagina vandaan komt. De sensoren en
+// alarmregels hierboven zijn die van dat moment. De webservice stuurt zijn starttijdstip
+// met elk antwoord mee; is het anders, dan is hij herstart (bijvoorbeeld na een wijziging
+// van brms.toml) en laadt de pagina zichzelf opnieuw (§5.6). De gekozen grafieken blijven
+// staan: die bewaart de pagina in de browser.
+const GESTART = {{ gestart | tojson }};
+let herlaadt = false;
+
+// Als fetch(), maar let op het starttijdstip van de webservice. Alle vragen aan de
+// webservice lopen hierlangs.
+async function haal(url, opties) {
+  const antwoord = await fetch(url, opties);
+  const kenmerk = antwoord.headers.get({{ kop_gestart | tojson }});
+  if (kenmerk !== null && kenmerk !== GESTART && !herlaadt) {
+    herlaadt = true;
+    location.reload();
+  }
+  return antwoord;
+}
+
+const LIVE_INTERVAL = 2000;   // ms tussen twee vragen aan /api/live
+const GAT = 900;              // s; een groter gat in de historie wordt niet doorverbonden
+const MAX_REEKSEN = 8;        // per grafiek; er zijn acht goed te onderscheiden kleuren
+const STROOK = 220;           // px hoogte per eenheid in een grafiek
+const BEWAARSLEUTEL = "brms-grafieken";
+// Waar een nieuwe grafiek mee begint, en waar een grafiek naar terugvalt als zijn bron
+// verandert (v0.62): live het laatste uur (v0.101; eerder 10 minuten), database de
+// laatste 24 uur.
+const VENSTER_STANDAARD = "t3600";
+const PERIODE_STANDAARD = "86400";
+const ALARM_INTERVAL = 30000; // ms tussen twee keer ophalen van de alarmperioden (live)
+
+// Live-vensters van een uur en langer worden samengevat per tijdvak (venster in s ->
+// breedte van een vak in s), zodat een reeks hooguit ongeveer 720 punten heeft. Alle
+// losse metingen van 24 uur zijn te veel voor de browser en voor de mobiele verbinding.
+const STAP = {3600: 5, 10800: 15, 21600: 30, 43200: 60, 86400: 120};
+
+const el = id => document.getElementById(id);
+const kleur = naam => getComputedStyle(document.documentElement).getPropertyValue(naam).trim();
+const sensor = id => SENSOREN.find(s => s.id === id);
+const eenheid = g => (GROOTHEDEN[g] || {eenheid: ""}).eenheid;
+
+// Alle grafieken op de pagina. Eén grafiek:
+//   {bron: "live"|"database", venster, periode, vak (het DOM-element),
+//    chart (Chart.js), reeksen: [reeks, ...],
+//    verschuiving  0 = het venster eindigt nu; N = N stappen eerder (zie sprong),
+//    anker         (live) het tijdstip waar het terugbladeren begon, zie vraagLive}
+// Eén reeks:
+//   {sensor (ID), grootheid, kleur (1..8), data: [{x: ms, y}], en voor live:
+//    geladen, na, vanaf – wat er al opgehaald is (zie vraagLive),
+//    eerder – of de webservice nog oudere metingen heeft dan dit venster,
+//    alarmen – de alarmperioden van deze reeks als [[begin ms, einde ms of null], ...]}
+let grafieken = [];
+
+// De tijd van de Pi (Unix-seconden) uit het laatste antwoord van /api/live. Vensters
+// worden met de klok van de Pi gerekend, niet met die van de browser.
+let piTijd = null;
+
+// --- tijd en getallen -------------------------------------------------------------
+// Tijdstempels zijn Unix-seconden UTC; de browser toont ze in de lokale tijd.
+const twee = n => String(n).padStart(2, "0");
+function klok(ms, metSeconden) {
+  const d = new Date(ms);
+  return twee(d.getHours()) + ":" + twee(d.getMinutes()) + (metSeconden ? ":" + twee(d.getSeconds()) : "");
+}
+function datum(ms) {
+  const d = new Date(ms);
+  return d.getDate() + "-" + (d.getMonth() + 1);
+}
+// Een getal op een as: hooguit drie decimalen, zonder overbodige nullen.
+const getal = w => Number(w).toLocaleString("nl-NL", {maximumFractionDigits: 3});
+// Een meetwaarde in de legenda en in de aanwijzer: met het vaste aantal decimalen van de
+// grootheid (§5.3.3, v0.61), bijvoorbeeld 19,0 °C en 12,60 V. Altijd even veel cijfers
+// achter de komma, zodat de tekst niet verspringt. Zonder punt tussen de duizendtallen:
+// "1.013 hPa" zou op drie decimalen lijken.
+function meetwaarde(grootheid, w) {
+  const d = (GROOTHEDEN[grootheid] || {}).decimalen;
+  if (d === undefined) return getal(w);
+  return Number(w).toLocaleString("nl-NL", {minimumFractionDigits: d, maximumFractionDigits: d,
+                                            useGrouping: false});
+}
+// Een meetwaarde met haar eenheid, zoals hij in de legenda en in de aanwijzer staat:
+// "19,0 °C". Een grootheid met kanten (de slagzij, §5.2.5 punt 10) staat er zonder teken,
+// met de kant erachter: "3,2° sb" of "1,0° bb". Positief is de eerste kant (stuurboord),
+// negatief de tweede (bakboord); bij precies 0 staat er geen kant.
+// Een grootheid met een code (de apparaattoestand van de MultiPlus, §5.2.2 punt 4) staat
+// er als de tekst bij die code: "bulk". Langs de as van de grafiek staat het getal.
+function waardeTekst(grootheid, w) {
+  const teksten = (GROOTHEDEN[grootheid] || {}).teksten;
+  if (teksten) return teksten[Math.round(w)] ?? String(Math.round(w));
+  const zijden = (GROOTHEDEN[grootheid] || {}).zijden;
+  if (!zijden) return meetwaarde(grootheid, w) + " " + eenheid(grootheid);
+  return meetwaarde(grootheid, Math.abs(w)) + "°" + (w > 0 ? " " + zijden[0] : w < 0 ? " " + zijden[1] : "");
+}
+// De kanten die bij een eenheid horen (voor de getallen langs de as), of undefined. Een as
+// is er per eenheid; de eenheid "graden" wordt alleen door de slagzij gebruikt.
+function zijdenVanEenheid(e) {
+  for (const naam in GROOTHEDEN)
+    if (GROOTHEDEN[naam].zijden && GROOTHEDEN[naam].eenheid === e) return GROOTHEDEN[naam].zijden;
+}
+// De leeftijd van een meting, kort, voor de legenda op een smal scherm: "0m", "-3m";
+// vanaf 100 minuten in uren ("-5u") en vanaf twee dagen in dagen ("-12d"), zodat een
+// oude meting uit de database geen getal van vijf cijfers geeft.
+function leeftijd(ms) {
+  const min = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (min === 0) return "0m";
+  if (min < 100) return "-" + min + "m";
+  if (min < 2880) return "-" + Math.round(min / 60) + "u";
+  return "-" + Math.round(min / 1440) + "d";
+}
+
+// De afstand tussen twee streepjes op de tijdas (in ms) bij een as van `breedte` ms: de
+// kleinste ronde stap waarmee er hooguit acht streepjes zijn.
+const TIJDSTAPPEN = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800,
+                     21600, 43200, 86400, 172800, 604800].map(s => s * 1000);
+const tijdstap = breedte => TIJDSTAPPEN.find(s => breedte / s <= 8) || TIJDSTAPPEN[TIJDSTAPPEN.length - 1];
+
+function status(tekst) { el("status").textContent = tekst || ""; }
+
+// --- onthouden van de indeling ------------------------------------------------------
+// Alleen de indeling (geen meetwaarden) staat in de browser. Lukt dat niet (privévenster),
+// dan werkt de pagina gewoon, maar begint ze de volgende keer opnieuw.
+function bewaar() {
+  try {
+    localStorage.setItem(BEWAARSLEUTEL, JSON.stringify(grafieken.map(g => ({
+      bron: g.bron, venster: g.venster, periode: g.periode,
+      boot: g.boot || undefined,   // alleen bij de bootgrafiek (undefined komt niet in de JSON)
+      reeksen: g.reeksen.map(r => ({sensor: r.sensor, grootheid: r.grootheid, kleur: r.kleur})),
+    }))));
+  } catch (e) { /* niet erg */ }
+}
+function bewaard() {
+  try { return JSON.parse(localStorage.getItem(BEWAARSLEUTEL)); } catch (e) { return null; }
+}
+
+// --- een grafiek opbouwen -------------------------------------------------------------
+// `bovenaan`: de grafiek komt vóór de bestaande grafieken in plaats van erachter (de
+// bootgrafiek, §5.6 "Bootpagina" punt 6).
+function nieuweGrafiek(bron, opgeslagen, bovenaan) {
+  const vak = el("sjabloon").content.firstElementChild.cloneNode(true);
+  const q = klasse => vak.querySelector("." + klasse);
+  const g = {bron, venster: VENSTER_STANDAARD, periode: PERIODE_STANDAARD, verschuiving: 0, anker: null,
+             vak, chart: null, reeksen: [], boot: false};
+  if (opgeslagen) {
+    g.venster = opgeslagen.venster || g.venster;
+    g.periode = opgeslagen.periode || g.periode;
+    g.boot = opgeslagen.boot === true;
+  }
+  vak.classList.toggle("boot", g.boot);
+  // De volgorde in `grafieken` is de volgorde op de pagina en in de bewaarde indeling.
+  if (bovenaan) grafieken.unshift(g); else grafieken.push(g);
+
+  // Zet de kop van de grafiek naar de bron: de keuzelijst van de bron zelf, en van de twee
+  // keuzelijsten voor de tijd alleen die van deze bron (venster bij live, periode bij de
+  // database).
+  const toonBron = () => {
+    q("bron").value = g.bron;
+    q("venster").hidden = g.bron !== "live";
+    q("periode").hidden = g.bron === "live";
+    q("venster").value = g.venster;
+    q("periode").value = g.periode;
+  };
+  toonBron();
+  // Een andere bron (v0.62): de reeksen blijven staan, de tijd valt terug op de standaard
+  // van de nieuwe bron en begint bij nu. ververs() gooit de punten van de oude bron weg en
+  // haalt ze opnieuw op uit de nieuwe.
+  q("bron").addEventListener("change", () => {
+    g.bron = q("bron").value === "database" ? "database" : "live";
+    g.venster = VENSTER_STANDAARD;
+    g.periode = PERIODE_STANDAARD;
+    g.verschuiving = 0;
+    g.anker = null;
+    toonBron();
+    bewaar();
+    ververs(g);
+  });
+
+  // Keuzelijsten: eerst de sensor, daarna de grootheden van díe sensor.
+  for (const s of SENSOREN) q("sensor").add(new Option(s.naam + " (" + s.type + ")", s.id));
+  const vulGrootheden = () => {
+    q("grootheid").replaceChildren();
+    for (const naam of (sensor(q("sensor").value) || {grootheden: []}).grootheden)
+      q("grootheid").add(new Option(naam + " (" + eenheid(naam) + ")", naam));
+  };
+  q("sensor").addEventListener("change", vulGrootheden);
+  vulGrootheden();
+
+  q("voegtoe").addEventListener("click", () => {
+    const melding = voegReeksToe(g, q("sensor").value, q("grootheid").value);
+    if (melding) meld(g, melding); else { bewaar(); ververs(g); }
+  });
+  q("venster").addEventListener("change", () => { g.venster = q("venster").value; g.verschuiving = 0; bewaar(); ververs(g); });
+  q("periode").addEventListener("change", () => { g.periode = q("periode").value; g.verschuiving = 0; bewaar(); ververs(g); });
+  q("eerder").addEventListener("click", () => {
+    // Live: bij de eerste stap terug het eindpunt vastleggen. Alle eerdere vensters worden
+    // vanaf dat punt geteld, zodat ze niet verschuiven terwijl er metingen bij komen.
+    if (g.bron === "live" && g.verschuiving === 0) g.anker = piTijd !== null ? piTijd : Math.floor(Date.now() / 1000);
+    g.verschuiving += 1;
+    ververs(g);
+  });
+  q("later").addEventListener("click", () => { g.verschuiving = Math.max(0, g.verschuiving - 1); ververs(g); });
+  q("nu").addEventListener("click", () => { g.verschuiving = 0; ververs(g); });
+  q("weg").addEventListener("click", () => {
+    if (g.chart) g.chart.destroy();
+    grafieken = grafieken.filter(x => x !== g);
+    vak.remove();
+    el("leeg").hidden = grafieken.length > 0;
+    bewaar();
+  });
+
+  if (bovenaan) el("grafieken").prepend(vak); else el("grafieken").appendChild(vak);
+  el("leeg").hidden = true;
+  for (const r of (opgeslagen ? opgeslagen.reeksen || [] : []))
+    voegReeksToe(g, r.sensor, r.grootheid, r.kleur);
+  ververs(g);
+  return g;
+}
+
+// Voegt een reeks toe aan een grafiek. Geeft een melding terug als dat niet kan.
+function voegReeksToe(g, sensorId, grootheid, gewensteKleur) {
+  const s = sensor(sensorId);
+  if (!s || !GROOTHEDEN[grootheid]) return "Kies een sensor en een grootheid.";
+  if (g.reeksen.some(r => r.sensor === sensorId && r.grootheid === grootheid))
+    return s.naam + " · " + grootheid + " staat al in deze grafiek.";
+  if (g.reeksen.length >= MAX_REEKSEN)
+    return "Een grafiek heeft hooguit " + MAX_REEKSEN + " reeksen; maak een tweede grafiek.";
+  // De eerste vrije kleur. Een reeks houdt zijn kleur, ook als een andere wordt verwijderd.
+  const bezet = g.reeksen.map(r => r.kleur);
+  let k = gewensteKleur && !bezet.includes(gewensteKleur) ? gewensteKleur : 1;
+  while (bezet.includes(k)) k++;
+  g.reeksen.push({sensor: sensorId, grootheid, kleur: k, data: [], geladen: false, na: 0, vanaf: null,
+                  eerder: false, alarmen: []});
+  return "";
+}
+
+function meld(g, tekst) { g.vak.querySelector(".melding").textContent = tekst || ""; }
+
+// Het gekozen live-venster: {aantal} voor "laatste N metingen", of {duur, stap} voor een
+// tijdvenster (stap 0 = elke meting, anders samengevat per `stap` seconden).
+function venster(g) {
+  const n = Number(g.venster.slice(1));
+  return g.venster[0] === "n" ? {aantal: n} : {duur: n, stap: STAP[n] || 0};
+}
+
+// Hoe ver "eerder" en "later" het venster per stap verschuiven (§5.6 punt 4, v0.101):
+//   - een venster of periode in tijd: een derde ervan, in seconden (bij 1 uur 20 minuten);
+//   - "laatste N metingen": de helft, in metingen (bij 50 metingen 25).
+// Een stap is zo kleiner dan het venster: na een stap staat een deel van het vorige beeld
+// er nog, en is te zien waar je bent. Alle keuzes in de lijsten zijn deelbaar door 3,
+// respectievelijk 2, dus de uitkomst is een heel getal.
+function sprong(g) {
+  if (g.bron !== "live") return Number(g.periode) / 3;
+  const v = venster(g);
+  return v.aantal ? v.aantal / 2 : v.duur / 3;
+}
+
+// Tekent de grafiek opnieuw op (na een andere keuze of een andere set reeksen) en haalt de
+// gegevens opnieuw op.
+function ververs(g) {
+  for (const r of g.reeksen) { r.data = []; r.geladen = false; r.na = 0; r.vanaf = null; r.eerder = false; }
+  g.vak.querySelector(".later").disabled = g.vak.querySelector(".nu").disabled = g.verschuiving === 0;
+  zetEerder(g);
+  bouwChart(g);
+  if (!g.reeksen.length) { meld(g, "Kies een sensor en een grootheid en klik op Toevoegen."); return; }
+  if (g.bron === "live") { meld(g, "Live: laden …"); vraagLive(); laadAlarmen(g); }
+  else laadHistorie(g);
+}
+
+// --- alarmen in de grafiek (§5.5.3 punt 9) ---------------------------------------------
+// Haalt voor elke reeks met een alarmregel de alarmperioden uit de database en tekent de
+// grafiek opnieuw. Zonder `van` en `tot` (live): de laatste 24 uur, zoveel als de
+// live-grafiek hooguit toont.
+async function laadAlarmen(g, van, tot) {
+  if (van === undefined) {
+    tot = (piTijd !== null ? piTijd : Math.floor(Date.now() / 1000)) + 60;
+    van = tot - 86400;
+  }
+  const reeksen = g.reeksen.filter(r => regelsVan(r).length);
+  if (!reeksen.length) return;
+  try {
+    await Promise.all(reeksen.map(async r => {
+      const a = await haal("/api/alarmen?sensor=" + encodeURIComponent(r.sensor)
+                            + "&grootheid=" + encodeURIComponent(r.grootheid) + "&van=" + van + "&tot=" + tot);
+      if (!a.ok) throw new Error("fout " + a.status);
+      r.alarmen = (await a.json()).perioden.map(p => [p[0] * 1000, p[1] === null ? null : p[1] * 1000]);
+    }));
+    if (g.chart) g.chart.update();
+  } catch (e) { /* de grafiek zelf werkt ook zonder alarmperioden */ }
+}
+
+// Een kleur als #rrggbb met doorzichtigheid, voor het arceren.
+function doorzichtig(hex, alfa) {
+  const n = parseInt(hex.replace("#", ""), 16);
+  return "rgba(" + (n >> 16 & 255) + "," + (n >> 8 & 255) + "," + (n & 255) + "," + alfa + ")";
+}
+
+// Tekent in een grafiek de alarmperioden (vóór de lijnen, als vlak) en de grenzen (ná de
+// lijnen). Elke reeks tekent in de strook van zijn eigen verticale as.
+function alarmPlugin(g) {
+  return {
+    id: "alarmen",
+    beforeDatasetsDraw: chart => {
+      const ctx = chart.ctx, vlak = chart.chartArea, x = chart.scales.x;
+      ctx.save();
+      ctx.fillStyle = doorzichtig(kleur("--fout"), 0.14);
+      g.reeksen.forEach((r, i) => {
+        const y = chart.scales[chart.data.datasets[i] && chart.data.datasets[i].yAxisID];
+        if (!y) return;
+        for (const [begin, einde] of r.alarmen) {
+          // Een alarm dat nog actief is, loopt door tot de rechterrand.
+          const links = Math.max(vlak.left, x.getPixelForValue(begin));
+          const rechts = Math.min(vlak.right, einde === null ? vlak.right : x.getPixelForValue(einde));
+          // Een heel kort alarm blijft zichtbaar als een streep van 2 px.
+          if (rechts >= vlak.left && links <= vlak.right)
+            ctx.fillRect(links, y.top, Math.max(2, rechts - links), y.bottom - y.top);
+        }
+      });
+      ctx.restore();
+    },
+    afterDatasetsDraw: chart => {
+      const ctx = chart.ctx, vlak = chart.chartArea;
+      ctx.save();
+      g.reeksen.forEach((r, i) => {
+        const y = chart.scales[chart.data.datasets[i] && chart.data.datasets[i].yAxisID];
+        if (!y) return;
+        ctx.strokeStyle = kleur("--reeks-" + r.kleur);
+        const lijn = (waarde, streep, dikte) => {
+          // Een grens buiten het bereik van de as wordt niet getekend: de as volgt de
+          // metingen, niet de grens.
+          if (waarde === undefined || waarde < y.min || waarde > y.max) return;
+          const py = Math.round(y.getPixelForValue(waarde)) + 0.5;
+          ctx.setLineDash(streep);
+          ctx.lineWidth = dikte;
+          ctx.beginPath(); ctx.moveTo(vlak.left, py); ctx.lineTo(vlak.right, py); ctx.stroke();
+        };
+        for (const regel of regelsVan(r)) {
+          lijn(regel.boven !== undefined ? regel.boven : regel.onder, [7, 4], 1.5);
+          lijn(regel.herstel, [2, 3], 1);
+        }
+      });
+      ctx.restore();
+    },
+  };
+}
+
+// De knop "eerder" van een live-grafiek werkt alleen als de webservice nog oudere metingen
+// in het geheugen heeft dan het getoonde venster (van minstens één reeks). De database
+// kan altijd verder terug.
+function zetEerder(g) {
+  g.vak.querySelector(".eerder").disabled = g.bron === "live" && !g.reeksen.some(r => r.eerder);
+}
+
+// Maakt het Chart.js-object voor de huidige reeksen van de grafiek.
+function bouwChart(g) {
+  if (g.chart) g.chart.destroy();
+  const as = kleur("--as"), raster = kleur("--raster");
+
+  // Eén verticale as per eenheid. De assen staan onder elkaar ('stack'), elk in een eigen
+  // strook: reeksen met dezelfde eenheid delen een as, andere eenheden mengen niet.
+  const eenheden = [...new Set(g.reeksen.map(r => eenheid(r.grootheid)))];
+  const schalen = {
+    x: {type: "linear", grid: {color: raster},
+        // Streepjes op ronde tijden (hele minuten, kwartieren, uren, dagen) in de lokale
+        // tijd, in plaats van de willekeurige waarden die een getallenas zelf kiest.
+        afterBuildTicks: function (schaal) {
+          const stap = tijdstap(schaal.max - schaal.min);
+          const zone = new Date(schaal.min).getTimezoneOffset() * 60000;
+          schaal.ticks = [];
+          for (let t = Math.ceil((schaal.min - zone) / stap) * stap + zone; t <= schaal.max; t += stap)
+            schaal.ticks.push({value: t});
+        },
+        ticks: {color: as, maxRotation: 0, autoSkip: false,
+                // Stappen van een dag of meer: datum. Korter dan een minuut: tijd met
+                // seconden. Anders uren en minuten.
+                callback: function (v) {
+                  const stap = tijdstap(this.max - this.min);
+                  return stap >= 86400e3 ? datum(v) : klok(v, stap < 60e3);
+                }}},
+  };
+  // Chart.js stapelt de assen van onder naar boven; daarom in omgekeerde volgorde, zodat de
+  // eenheid van de eerste reeks bovenaan staat.
+  for (let i = eenheden.length - 1; i >= 0; i--) {
+    // Bij de slagzij staan de getallen langs de as zonder teken, met de kant erachter:
+    // "5 sb" boven de nul, "5 bb" eronder (§5.2.5 punt 10).
+    const zijden = zijdenVanEenheid(eenheden[i]);
+    const langsAs = zijden
+      ? v => getal(Math.abs(v)) + (v > 0 ? " " + zijden[0] : v < 0 ? " " + zijden[1] : "")
+      : v => getal(v);
+    schalen["y" + i] = {stack: "eenheden", stackWeight: 1, offset: eenheden.length > 1,
+                        grace: "8%",   // wat lucht, zodat een lijn niet tegen de rand van zijn strook ligt
+                        grid: {color: raster}, ticks: {color: as, callback: langsAs},
+                        title: {display: true, text: eenheden[i], color: as}};
+  }
+  if (!eenheden.length) schalen.y0 = {display: false};
+  g.vak.querySelector(".doek").style.height = Math.max(1, eenheden.length) * STROOK + "px";
+  // De uitleg van arcering en grenslijnen alleen tonen als er een alarmregel meespeelt.
+  g.vak.querySelector(".uitleg").hidden = !g.reeksen.some(r => regelsVan(r).length);
+
+  g.chart = new Chart(g.vak.querySelector("canvas"), {
+    type: "line",
+    data: {datasets: g.reeksen.map(r => ({
+      label: sensor(r.sensor).naam + " · " + r.grootheid,
+      data: r.data,
+      yAxisID: "y" + eenheden.indexOf(eenheid(r.grootheid)),
+      borderColor: kleur("--reeks-" + r.kleur), backgroundColor: kleur("--reeks-" + r.kleur),
+      borderWidth: 2, pointRadius: 0, pointHitRadius: 10,
+      // Een toestand (0/1) springt; die als schuine lijn tekenen zou misleiden.
+      stepped: (GROOTHEDEN[r.grootheid] || {}).soort === "toestand" ? "before" : false,
+    }))},
+    // Een lijn tussen de stroken, zodat duidelijk is waar de ene schaal ophoudt en de
+    // andere begint.
+    plugins: [alarmPlugin(g), {id: "stroken", afterDraw: chart => {
+      const ctx = chart.ctx, vlak = chart.chartArea;
+      ctx.save();
+      ctx.strokeStyle = kleur("--rand");
+      ctx.lineWidth = 1;
+      for (let i = 1; i < eenheden.length; i++) {
+        const y = Math.round(chart.scales["y" + i].top) - 0.5;
+        ctx.beginPath(); ctx.moveTo(vlak.left, y); ctx.lineTo(vlak.right, y); ctx.stroke();
+      }
+      ctx.restore();
+    }}],
+    options: {
+      animation: false, parsing: false, maintainAspectRatio: false,
+      interaction: {mode: "nearest", axis: "x", intersect: false},
+      scales: schalen,
+      plugins: {
+        legend: {display: false},   // de legenda staat boven de grafiek, met de laatste waarde
+        tooltip: {callbacks: {
+          title: items => datum(items[0].parsed.x) + "  " + klok(items[0].parsed.x, true),
+          label: item => item.dataset.label + ": "
+                         + waardeTekst(g.reeksen[item.datasetIndex].grootheid, item.parsed.y),
+        }},
+      },
+    },
+  });
+  tekenLegenda(g);
+}
+
+// De legenda: per reeks de kleur, de naam, de laatste waarde en een knop om hem te
+// verwijderen. De tekst staat in de gewone tekstkleur; alleen het streepje draagt de kleur.
+function tekenLegenda(g) {
+  const legenda = g.vak.querySelector(".legenda");
+  legenda.replaceChildren();
+  for (const r of g.reeksen) {
+    const item = document.createElement("span");
+    item.className = "reeks";
+    const streep = document.createElement("i");
+    streep.style.background = kleur("--reeks-" + r.kleur);
+    // De naam: de sensor, met de grootheid erachter in een eigen vakje dat op een smal
+    // scherm verborgen wordt (zie de stijl bovenaan).
+    const naam = document.createElement("span");
+    naam.className = "naam";
+    naam.title = sensor(r.sensor).naam + " · " + r.grootheid;
+    const grootheid = document.createElement("span");
+    grootheid.className = "grootheid";
+    grootheid.textContent = " · " + r.grootheid;
+    naam.append(sensor(r.sensor).naam, grootheid);
+    const waarde = document.createElement("span");
+    waarde.className = "waarde";
+    r.waardeVak = waarde;   // toonWaarden vult dit bij elke verversing
+    const weg = document.createElement("button");
+    weg.className = "kaal";
+    weg.title = "Deze reeks uit de grafiek halen";
+    weg.textContent = "✕";
+    weg.addEventListener("click", () => {
+      g.reeksen = g.reeksen.filter(x => x !== r);
+      bewaar();
+      ververs(g);
+    });
+    item.append(streep, naam, waarde, weg);
+    legenda.appendChild(item);
+  }
+  toonWaarden(g);
+}
+
+// Zet bij elke reeks in de legenda de laatste waarde met het tijdstip. De legenda zelf
+// blijft staan (anders zou een knop onder de muis telkens vervangen worden).
+// Het tijdstip staat er in twee vormen, waarvan de stijl er één toont: op een breed scherm
+// de kloktijd met seconden, op een smal scherm de leeftijd in minuten (v0.61).
+function toonWaarden(g) {
+  for (const r of g.reeksen) {
+    if (!r.waardeVak) continue;
+    let laatste = null;
+    for (let i = r.data.length - 1; i >= 0 && !laatste; i--) if (r.data[i].y !== null) laatste = r.data[i];
+    if (!laatste) { r.waardeVak.textContent = "–"; continue; }
+    const breed = document.createElement("span");
+    breed.className = "breed";
+    breed.textContent = "(" + klok(laatste.x, true) + ")";
+    const smal = document.createElement("span");
+    smal.className = "smal";
+    smal.textContent = "(" + leeftijd(laatste.x) + ")";
+    r.waardeVak.replaceChildren(waardeTekst(r.grootheid, laatste.y) + " ",
+                                breed, smal);
+  }
+}
+
+// --- live: de metingen van de bus --------------------------------------------------
+// Eén aanvraag voor alle reeksen van alle live-grafieken. Per reeks wordt bijgehouden wat
+// er al is: de eerste keer het hele venster, daarna alleen wat nieuw is.
+//
+// Een grafiek met een eerder venster (verschuiving > 0) staat stil: zijn reeksen worden één
+// keer opgehaald en daarna niet meer. Het venster wordt geteld vanaf het anker (het
+// tijdstip waarop het terugbladeren begon):
+//   per tijd    tot = anker - N × sprong, van = tot - duur          (sprong = duur / 3)
+//   per aantal  de `aantal` metingen vóór de laatste N × sprong metingen van vóór het
+//               anker                                               (sprong = aantal / 2)
+let bezig = false;
+async function vraagLive() {
+  if (bezig) return;
+  const doelen = [];   // per vraag: de grafiek, de reeks en het venster van dat moment
+  for (const g of grafieken) {
+    if (g.bron !== "live") continue;
+    const v = venster(g);
+    for (const r of g.reeksen) {
+      const vraag = {sensor: r.sensor, grootheid: r.grootheid};
+      let vol = true;   // vraagt deze vraag het hele venster op (en geen aanvulling)?
+      if (g.verschuiving > 0) {
+        if (r.geladen) continue;   // een eerder venster verandert niet meer
+        if (v.aantal) {
+          vraag.aantal = v.aantal; vraag.overslaan = g.verschuiving * sprong(g); vraag.tot = g.anker;
+        } else {
+          vraag.tot = g.anker - g.verschuiving * sprong(g);
+          vraag.vanaf = vraag.tot - v.duur;
+          if (v.stap) vraag.stap = v.stap;
+        }
+      } else if (v.stap) {
+        // Samengevat: eerst het hele venster, daarna alleen de laatste tijdvakken opnieuw.
+        vraag.stap = v.stap;
+        if (r.vanaf === null) vraag.venster = v.duur; else { vraag.vanaf = r.vanaf; vol = false; }
+      } else if (r.geladen) {
+        vraag.na = r.na;   // vervolgvraag: alleen wat nieuw is
+        vol = false;
+      } else if (v.aantal) {
+        vraag.aantal = v.aantal;
+      } else {
+        vraag.venster = v.duur;
+      }
+      doelen.push({g, r, v, data: r.data, vraag, vol, verschuiving: g.verschuiving});
+    }
+  }
+  if (!doelen.length) return;
+  bezig = true;
+  try {
+    const antwoord = await haal("/api/live", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({vragen: doelen.map(d => d.vraag)})});
+    if (!antwoord.ok) throw new Error("fout " + antwoord.status);
+    const d = await antwoord.json();
+    piTijd = d.nu;
+    const geraakt = new Set();   // grafieken waarvoor in dit antwoord iets binnenkwam
+    status(d.broker === false ? "De MQTT-broker is niet bereikbaar; er komen geen metingen binnen." : "");
+
+    doelen.forEach((doel, i) => {
+      const {g, r, v} = doel, data = r.data;
+      // Is er intussen iets anders gekozen (ander venster, reeks verwijderd), dan hoort dit
+      // antwoord bij een oude vraag en vervalt het.
+      if (data !== doel.data || !g.reeksen.includes(r) || g.verschuiving !== doel.verschuiving) return;
+      const punten = d.punten[i] || [];
+      geraakt.add(g);
+      r.geladen = true;
+      // Alleen een vraag om het hele venster zegt of er nog oudere metingen zijn.
+      if (doel.vol) r.eerder = !!(d.eerder && d.eerder[i]);
+      r.na = d.nr;
+      // Het lopende tijdvak verandert nog, en in het vak daarvoor kan sinds de vorige vraag
+      // nog een meting gevallen zijn: die twee worden de volgende keer opnieuw gevraagd.
+      if (v.stap) r.vanaf = (Math.floor(d.nu / v.stap) - 1) * v.stap;
+      if (v.stap && punten.length) {
+        // Tijdvakken die opnieuw binnenkomen, vervangen de oude.
+        const eerste = punten[0][0] * 1000;
+        while (data.length && data[data.length - 1].x >= eerste) data.pop();
+      }
+      for (const [ts, w] of punten) data.push({x: ts * 1000, y: w});
+    });
+
+    // Het venster toepassen op elke live-grafiek, ook als er niets nieuws kwam: de as
+    // schuift mee met de tijd en wat buiten het venster valt, verdwijnt.
+    for (const g of grafieken) {
+      if (g.bron !== "live" || !g.reeksen.length) continue;
+      const v = venster(g);
+      if (g.verschuiving > 0) {
+        // Een eerder venster staat stil: alleen tekenen als het net is binnengekomen.
+        if (geraakt.has(g)) toonEerderVenster(g, v);
+        continue;
+      }
+      g.reeksen.forEach((r, i) => {
+        let weg = 0;
+        if (v.aantal) {
+          weg = Math.max(0, r.data.length - v.aantal);
+        } else {
+          const begin = (d.nu - v.duur) * 1000;
+          while (weg < r.data.length && r.data[weg].x < begin) weg++;
+        }
+        r.data.splice(0, weg);
+        // Wat uit het venster schuift, staat nog in het geheugen van de webservice:
+        // daarheen kan teruggebladerd worden.
+        if (weg) r.eerder = true;
+        g.chart.data.datasets[i].pointRadius = v.aantal ? 2 : 0;
+      });
+      zetEerder(g);
+      g.chart.options.scales.x.min = v.aantal ? undefined : (d.nu - v.duur) * 1000;
+      g.chart.options.scales.x.max = v.aantal ? undefined : d.nu * 1000;
+      g.chart.update();
+      toonWaarden(g);
+      const tekst = g.vak.querySelector(".venster").selectedOptions[0].textContent;
+      meld(g, g.reeksen.every(r => !r.data.length)
+        ? "Live: wachten op metingen …"
+        : "Live, " + tekst + ": " + (v.stap ? "samengevat per " + v.stap + " s" : "elke ontvangen meting")
+          + ", ververst om de " + LIVE_INTERVAL / 1000 + " s.");
+    }
+  } catch (e) {
+    status("Geen verbinding met de BRMS-webservice (" + e.message + ").");
+  } finally {
+    bezig = false;
+  }
+}
+
+// Tekent een eerder live-venster (verschuiving > 0) dat zojuist is opgehaald.
+function toonEerderVenster(g, v) {
+  g.reeksen.forEach((r, i) => { g.chart.data.datasets[i].pointRadius = v.aantal ? 2 : 0; });
+  let van, tot;   // ms
+  if (v.aantal) {
+    // Per aantal ligt het tijdsbereik niet vast: de as volgt de metingen zelf.
+    g.chart.options.scales.x.min = g.chart.options.scales.x.max = undefined;
+    const tijden = g.reeksen.flatMap(r => r.data.length ? [r.data[0].x, r.data[r.data.length - 1].x] : []);
+    van = Math.min(...tijden); tot = Math.max(...tijden);
+  } else {
+    // Per tijd toont de as het hele venster, ook waar geen metingen zijn.
+    tot = (g.anker - g.verschuiving * sprong(g)) * 1000;
+    van = tot - v.duur * 1000;
+    g.chart.options.scales.x.min = van;
+    g.chart.options.scales.x.max = tot;
+  }
+  zetEerder(g);
+  g.chart.update();
+  toonWaarden(g);
+  const wat = v.aantal ? v.aantal + " metingen"
+    : g.vak.querySelector(".venster").selectedOptions[0].textContent.replace("laatste ", "");
+  meld(g, g.reeksen.every(r => !r.data.length)
+    ? "Live, eerder: geen metingen in het geheugen van de webservice."
+    : "Live, eerder (" + wat + "): " + datum(van) + " " + klok(van, true)
+      + "  –  " + klok(tot, true) + ". Staat stil; “nu” laat de grafiek weer meelopen.");
+}
+
+// --- database: de opgeslagen historie ------------------------------------------------
+async function laadHistorie(g) {
+  const periode = Number(g.periode);
+  // Elke stap terug is een derde van de periode (zie sprong).
+  const tot = Math.floor(Date.now() / 1000) - g.verschuiving * sprong(g);
+  const van = tot - periode;
+  const reeksen = g.reeksen.slice();
+  meld(g, "Database: laden …");
+  try {
+    const antwoorden = await Promise.all(reeksen.map(async r => {
+      const a = await haal("/api/historie?sensor=" + encodeURIComponent(r.sensor)
+                            + "&grootheid=" + encodeURIComponent(r.grootheid) + "&van=" + van + "&tot=" + tot);
+      if (!a.ok) throw new Error("fout " + a.status);
+      return a.json();
+    }));
+    // Is er intussen iets anders gekozen (ook: de bron is live geworden), dan vervalt dit
+    // antwoord.
+    if (g.bron !== "database" || g.reeksen.length !== reeksen.length
+        || g.reeksen.some((r, i) => r !== reeksen[i]) || Number(g.periode) !== periode) return;
+    let rijen = 0;
+    reeksen.forEach((r, i) => {
+      r.data.length = 0;
+      let vorige = null;
+      for (const [ts, w] of antwoorden[i].punten) {
+        // Een interval zonder data levert geen rij op (§5.3.2). Zo'n gat blijft open:
+        // een lijn eroverheen zou waarden suggereren die er niet zijn.
+        if (vorige !== null && ts - vorige > GAT) r.data.push({x: (vorige + 1) * 1000, y: null});
+        r.data.push({x: ts * 1000, y: w});
+        vorige = ts;
+      }
+      rijen += antwoorden[i].punten.length;
+      g.chart.data.datasets[i].pointRadius = antwoorden[i].punten.length <= 60 ? 2 : 0;
+    });
+    // De as toont de hele gekozen periode, ook waar geen data is.
+    g.chart.options.scales.x.min = van * 1000;
+    g.chart.options.scales.x.max = tot * 1000;
+    g.chart.update();
+    toonWaarden(g);
+    laadAlarmen(g, van, tot);
+    const bereik = datum(van * 1000) + " " + klok(van * 1000) + "  –  " + datum(tot * 1000) + " " + klok(tot * 1000);
+    meld(g, rijen ? "Database: " + bereik + "  ·  " + rijen + " rijen (gemiddelde per 5 minuten)."
+                  : "Database: geen gegevens tussen " + bereik + ".");
+    status("");
+  } catch (e) {
+    status("Geen verbinding met de BRMS-webservice (" + e.message + ").");
+  }
+}
+
+// --- begin -----------------------------------------------------------------------------
+// Een nieuwe grafiek begint als live-grafiek; de bron is in de grafiek te wijzigen.
+el("plus").addEventListener("click", () => { nieuweGrafiek("live"); bewaar(); });
+
+const vorigeKeer = bewaard();
+if (Array.isArray(vorigeKeer)) {
+  // De indeling van de vorige keer. Reeksen van sensoren die niet meer in de configuratie
+  // staan, vallen vanzelf af (voegReeksToe weigert ze).
+  for (const g of vorigeKeer) nieuweGrafiek(g.bron === "database" ? "database" : "live", g);
+} else if (SENSOREN.length) {
+  // Eerste bezoek: één live-grafiek met de eerste grootheid van de eerste sensor, zodat er
+  // meteen iets te zien is.
+  const g = nieuweGrafiek("live");
+  if (SENSOREN[0].grootheden.length) { voegReeksToe(g, SENSOREN[0].id, SENSOREN[0].grootheden[0]); ververs(g); }
+}
+
+// --- een klik op de bootpagina (§5.6 "Bootpagina" punt 6) ----------------------------
+// De bootpagina verwijst hierheen met ?sensor=<id>&grootheid=<naam>. Die waarde komt als
+// reeks in de bootgrafiek:
+//   - is er nog geen bootgrafiek, dan komt er een nieuwe bovenaan (live); de bestaande
+//     grafieken blijven ongewijzigd en staan eronder;
+//   - is er al een, dan komt de reeks erbij (een reeks die er al in staat niet nog eens;
+//     bij 8 reeksen meldt de grafiek dat hij vol is);
+//   - de bootgrafiek blijft staan (en wordt met de indeling onthouden) tot de gebruiker
+//     hem met het kruisje sluit; daarna maakt een volgende klik een nieuwe.
+(() => {
+  const vraag = new URLSearchParams(location.search);
+  if (!vraag.has("sensor")) return;
+  // De vraag uit het adres halen: opnieuw laden van de pagina (of een herstart van de
+  // webservice, zie haal) mag de reeks niet nog eens toevoegen.
+  history.replaceState(null, "", location.pathname);
+  // Een MAC-adres staat in hoofdletters in de configuratie; een vrij gekozen ID (Shelly)
+  // zoals het getypt is.
+  const gevraagd = vraag.get("sensor"), grootheid = vraag.get("grootheid");
+  const s = sensor(gevraagd) || sensor(gevraagd.toUpperCase());
+  if (!s || !s.grootheden.includes(grootheid)) {
+    status("De bootpagina vroeg om een sensor of grootheid die niet in de configuratie staat.");
+    return;
+  }
+  const g = grafieken.find(x => x.boot) || nieuweGrafiek("live", {boot: true}, true);
+  const staatErAl = g.reeksen.some(r => r.sensor === s.id && r.grootheid === grootheid);
+  const melding = staatErAl ? "" : voegReeksToe(g, s.id, grootheid);
+  bewaar();
+  if (!staatErAl && !melding) ververs(g);
+  if (melding) meld(g, melding);
+  // De bootgrafiek staat bovenaan; daar begint de pagina ook.
+  window.scrollTo(0, 0);
+})();
+
+el("leeg").hidden = grafieken.length > 0;
+if (!SENSOREN.length) status("Er staan geen sensoren in de configuratie.");
+setInterval(vraagLive, LIVE_INTERVAL);
+// De alarmperioden van de live-grafieken af en toe verversen: een alarm kan beginnen of
+// eindigen terwijl de pagina openstaat.
+setInterval(() => { for (const g of grafieken) if (g.bron === "live") laadAlarmen(g); }, ALARM_INTERVAL);
+// Een ander thema heeft andere kleuren voor assen, raster en reeksen; die staan in de
+// tekening van elke grafiek. Opnieuw laden is de eenvoudigste manier om alles in de nieuwe
+// kleuren te tekenen (de indeling blijft bewaard in de browser).
+document.addEventListener("brms-thema", () => location.reload());
+</script>
+{% endblock %}
